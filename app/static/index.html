@@ -161,7 +161,7 @@
       <div id="loading">Loading preview…</div>
       <canvas id="canvas" aria-label="Photo preview"></canvas>
       <div class="hint" id="levelHint">Drag along a line that should be level or upright</div>
-      <div class="hint" id="ksHint">Drag the four corners onto the document's corners. Arrow keys nudge the last one.</div>
+      <div class="hint" id="ksHint">Drag the corners onto the document's corners, or pull an edge to move a whole side. Arrow keys nudge the last corner.</div>
       <div class="hint" id="cropHint">Drag a corner or edge to crop, or drag inside to move</div>
     </div>
     <div class="controls">
@@ -267,6 +267,7 @@
     keystone: null,
     ksPreview: false,
     ksDrag: null,     // index of the corner being dragged
+    ksEdge: null,     // {i, x, y, start} while pulling the side from corner i to corner i + 1
     ksActive: null,   // last corner touched, for nudging with the arrow keys
   };
 
@@ -565,7 +566,7 @@
     state.quarter = 0; state.fine = 0; state.img = null;
     state.crop = null; state.cropMode = false; state.drag = null;
     state.aspect = 'free'; state.aspectSwap = false;
-    state.keystone = null; state.ksPreview = false; state.ksDrag = null; state.ksActive = null;
+    state.keystone = null; state.ksPreview = false; state.ksDrag = null; state.ksEdge = null; state.ksActive = null;
     srcCache = null; ksResult = null;
     state.level = true;   // start with "Level by line" on: drawing a line is the quickest way to straighten
     syncControls();
@@ -779,7 +780,20 @@
     ctx.closePath();
     ctx.stroke();
 
-    // handles
+    // side handles: a short bar across the middle of each side
+    Q.forEach((a, i) => {
+      const b = Q[(i + 1) % 4], len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len < 40) return;
+      const ux = (b.x - a.x) / len, uy = (b.y - a.y) / len, mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      ctx.beginPath();
+      ctx.moveTo(mx - ux * 12, my - uy * 12); ctx.lineTo(mx + ux * 12, my + uy * 12);
+      ctx.lineCap = 'round';
+      ctx.lineWidth = 7;
+      ctx.strokeStyle = state.ksEdge && state.ksEdge.i === i ? 'rgba(138,180,255,0.95)' : '#fff';
+      ctx.stroke();
+    });
+
+    // corner handles
     Q.forEach((p, i) => {
       ctx.beginPath();
       ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
@@ -887,7 +901,7 @@
       state.keystone = { points: defaultQuad(), aspect: 'auto' };
       state.fine = 0; state.crop = null; state.cropMode = false; state.level = false;
     }
-    state.ksPreview = false; state.ksDrag = null; state.ksActive = null;
+    state.ksPreview = false; state.ksDrag = null; state.ksEdge = null; state.ksActive = null;
     syncControls(); draw();
   };
   $('ksOff').onclick = () => $('ksBtn').click();
@@ -963,6 +977,36 @@
     });
     return best;
   }
+  // Which side (0 = top, 1 = right, 2 = bottom, 3 = left) is under the pointer, away from the corners.
+  function hitEdge(p, pointerType) {
+    if (!state.keystone || state.ksPreview || !layout) return null;
+    const tol = pointerType === 'touch' ? 22 : 12;
+    const Q = state.keystone.points.map(q => ({ x: q.x * layout.W, y: q.y * layout.H }));
+    let best = null, bestD = tol;
+    Q.forEach((a, i) => {
+      const b = Q[(i + 1) % 4], dx = b.x - a.x, dy = b.y - a.y, len2 = dx * dx + dy * dy;
+      if (!len2) return;
+      const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+      if (t < 0.1 || t > 0.9) return;   // near a corner: that's the corner's
+      const d = Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+      if (d <= bestD) { best = i; bestD = d; }
+    });
+    return best;
+  }
+  // Move side i (its two corners) by (dx, dy) fractions of the frame from where the drag
+  // started, as far as the corners stay inside the photo and the shape stays convex.
+  function moveEdge(i, start, dx, dy) {
+    const j = (i + 1) % 4, a = start[i], b = start[j];
+    dx = clamp(dx, -Math.min(a.x, b.x), 1 - Math.max(a.x, b.x));
+    dy = clamp(dy, -Math.min(a.y, b.y), 1 - Math.max(a.y, b.y));
+    const at = (t) => {
+      const P = start.slice();
+      P[i] = { x: a.x + dx * t, y: a.y + dy * t };
+      P[j] = { x: b.x + dx * t, y: b.y + dy * t };
+      return P;
+    };
+    state.keystone.points = at(search((t) => convex(at(t))));
+  }
   function moveCorner(i, x, y) {   // x, y as fractions of the frame
     const P = state.keystone.points.slice();
     P[i] = { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
@@ -971,8 +1015,16 @@
 
   canvas.addEventListener('pointerdown', (e) => {
     if (state.keystone) {
-      const i = hitCorner(pos(e), e.pointerType);
-      if (i === null) return;
+      const p = pos(e), i = hitCorner(p, e.pointerType);
+      if (i === null) {
+        const edge = hitEdge(p, e.pointerType);
+        if (edge === null) return;
+        canvas.setPointerCapture(e.pointerId);
+        state.ksEdge = { i: edge, x: p.x, y: p.y, start: state.keystone.points.slice() };
+        e.preventDefault();
+        draw();
+        return;
+      }
       canvas.setPointerCapture(e.pointerId);
       state.ksDrag = i; state.ksActive = i;
       e.preventDefault();
@@ -1001,7 +1053,17 @@
       draw();
       return;
     }
-    if (state.keystone) { canvas.style.cursor = hitCorner(p, e.pointerType) !== null ? 'grab' : ''; return; }
+    if (state.ksEdge) {
+      const d = state.ksEdge;
+      moveEdge(d.i, d.start, (p.x - d.x) / layout.W, (p.y - d.y) / layout.H);
+      draw();
+      return;
+    }
+    if (state.keystone) {
+      canvas.style.cursor = hitCorner(p, e.pointerType) !== null ? 'grab'
+        : hitEdge(p, e.pointerType) !== null ? 'move' : '';
+      return;
+    }
     if (state.drag) {
       const d = state.drag;
       const target = proposeCrop(d.start, d.handle, p.x - d.x, p.y - d.y);
@@ -1022,8 +1084,11 @@
     state.line.x1 = p.x; state.line.y1 = p.y;
     draw();
   });
-  canvas.addEventListener('pointercancel', () => { state.drag = null; state.ksDrag = null; state.line = null; draw(); });
+  canvas.addEventListener('pointercancel', () => {
+    state.drag = null; state.ksDrag = null; state.ksEdge = null; state.line = null; draw();
+  });
   canvas.addEventListener('pointerup', () => {
+    if (state.ksEdge) { state.ksEdge = null; draw(); return; }
     if (state.ksDrag !== null) { state.ksDrag = null; draw(); return; }
     if (state.drag) { state.drag = null; draw(); return; }
     const L = state.line;
