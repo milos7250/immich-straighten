@@ -80,12 +80,20 @@
   .toolbar .sep { width: 1px; background: var(--line); margin: 0 4px; }
   .toolbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
   .toolbar select { padding: 6px 8px; }
+  .ksinfo { color: var(--muted); font-variant-numeric: tabular-nums; align-self: center; }
   .spacer { flex: 1; }
   #busy { position: fixed; inset: 0; background: #000b; display: none; align-items: center; justify-content: center; z-index: 10; flex-direction: column; gap: 14px; }
   #busy.show { display: flex; }
   .spinner { width: 38px; height: 38px; border: 4px solid #fff3; border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .warn { color: #ffd27a; font-size: 14px; }
+  .keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin-top: 10px;
+          color: var(--muted); font-size: 12px; }
+  .keys span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  kbd { font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); background: var(--panel2);
+        border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 2px 5px; min-width: 18px;
+        text-align: center; }
+  @media (hover: none), (max-width: 640px) { .keys { display: none; } }  /* no keyboard on phones */
   @media (max-width: 640px) {
     .dial { flex-wrap: wrap; justify-content: center; gap: 8px; }
     .angle { order: -1; width: 100%; display: flex; justify-content: center; }
@@ -152,6 +160,7 @@
       <div id="loading">Loading preview…</div>
       <canvas id="canvas" aria-label="Photo preview"></canvas>
       <div class="hint" id="levelHint">Drag along a line that should be level or upright</div>
+      <div class="hint" id="ksHint">Drag the four corners onto the document's corners. Arrow keys nudge the last one.</div>
       <div class="hint" id="cropHint">Drag a corner or edge to crop, or drag inside to move</div>
     </div>
     <div class="controls">
@@ -174,6 +183,7 @@
         <button id="gridBtn" class="on" title="Grid (G)">Grid</button>
         <button id="edgesBtn" class="on" title="Show the parts that get cropped (E)">Show cropped edges</button>
         <button id="cropBtn" title="Adjust the crop (C)">Crop</button>
+        <button id="ksBtn" title="Fix perspective: stretch a document or sign to a rectangle (K)">Perspective</button>
         <span class="sep"></span>
         <button id="resetBtn" title="Reset (R)">Reset</button>
         <button class="primary" id="saveBtn">Save as new photo</button>
@@ -194,6 +204,21 @@
         <button id="cropReset" title="Largest crop that fits">Reset crop</button>
         <button id="cropDone" title="Finish cropping (C or Esc)">Done</button>
       </div>
+      <div class="toolbar" id="ksBar" hidden>
+        <label>Shape
+          <select id="ksAspect">
+            <option value="auto">Auto (from perspective)</option>
+            <option value="a4">A4 / A-series</option>
+            <option value="letter">US Letter</option>
+            <option value="1:1">Square</option>
+          </select>
+        </label>
+        <span class="ksinfo" id="ksInfo"></span>
+        <button id="ksPreview" title="Show the stretched result (P)">Show result</button>
+        <button id="ksResetPts" title="Put the corners back">Reset corners</button>
+        <button id="ksOff" title="Turn perspective correction off (K)">Remove perspective</button>
+      </div>
+      <div class="keys" id="keys" aria-label="Keyboard shortcuts"></div>
     </div>
   </section>
 
@@ -236,6 +261,12 @@
     aspect: 'free',
     aspectSwap: false,
     drag: null,   // {handle, x, y, start} while dragging the crop
+    // Perspective correction: {points: [TL, TR, BR, BL] as {x, y} fractions of the frame, aspect}
+    // or null. While it's on, only quarter turns apply (the corners take care of tilt and crop).
+    keystone: null,
+    ksPreview: false,
+    ksDrag: null,     // index of the corner being dragged
+    ksActive: null,   // last corner touched, for nudging with the arrow keys
   };
 
   // ----------------------------------------------------------------- helpers
@@ -325,6 +356,138 @@
     const w = fw / fh > r ? fh * r : fw, h = w / r;
     state.crop = fitCrop({ x0: -w / fw / 2, y0: -h / fh / 2, x1: w / fw / 2, y1: h / fh / 2 });
   }
+  // ----------------------------------------------------------------- perspective geometry
+  const defaultQuad = () => [{ x: .1, y: .1 }, { x: .9, y: .1 }, { x: .9, y: .9 }, { x: .1, y: .9 }];
+  // Corners TL, TR, BR, BL must turn the same way all round (clockwise on screen).
+  function convex(P) {
+    for (let i = 0; i < 4; i++) {
+      const a = P[i], b = P[(i + 1) % 4], c = P[(i + 2) % 4];
+      if ((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) <= 0) return false;
+    }
+    return true;
+  }
+  function solveLinear(A, b) {
+    const n = b.length, M = A.map((row, i) => [...row, b[i]]);
+    for (let col = 0; col < n; col++) {
+      let piv = col;
+      for (let r = col + 1; r < n; r++) if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+      [M[col], M[piv]] = [M[piv], M[col]];
+      for (let r = 0; r < n; r++) {
+        if (r === col) continue;
+        const f = M[r][col] / M[col][col];
+        for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c];
+      }
+    }
+    return M.map((row, i) => row[n] / row[i]);
+  }
+  // Coefficients [a..h] mapping a w x h rectangle onto quad (TL, TR, BR, BL):
+  // x' = (a x + b y + c) / (g x + h y + 1), y' = (d x + e y + f) / (g x + h y + 1). Same as the server.
+  function perspective(w, h, quad) {
+    const rect = [[0, 0], [w, 0], [w, h], [0, h]], A = [], b = [];
+    rect.forEach(([x, y], i) => {
+      const [X, Y] = quad[i];
+      A.push([x, y, 1, 0, 0, 0, -x * X, -y * X]); b.push(X);
+      A.push([0, 0, 0, x, y, 1, -x * Y, -y * Y]); b.push(Y);
+    });
+    return solveLinear(A, b);
+  }
+  // Width / height of the real rectangle seen in perspective. Estimates the camera's focal
+  // length from the vanishing points (Zhang & He, "Whiteboard scanning and image enhancement"),
+  // assuming the photo's centre is on the optical axis. Falls back to the side lengths if the
+  // estimate is implausible.
+  function estimateAspect() {
+    const [fw, fh] = frameDims();
+    const P = state.keystone.points.map(p => [p.x * fw, p.y * fh]);
+    const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+    const sides = Math.max(dist(P[0], P[1]), dist(P[3], P[2])) / Math.max(dist(P[0], P[3]), dist(P[1], P[2]));
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const m1 = [...P[0], 1], m2 = [...P[1], 1], m3 = [...P[3], 1], m4 = [...P[2], 1];  // TL, TR, BL, BR
+    const k2 = dot(cross(m1, m4), m3) / dot(cross(m2, m4), m3);
+    const k3 = dot(cross(m1, m4), m2) / dot(cross(m3, m4), m2);
+    const n2 = m2.map((v, i) => k2 * v - m1[i]), n3 = m3.map((v, i) => k3 * v - m1[i]);
+    const u0 = fw / 2, v0 = fh / 2, diag = Math.hypot(fw, fh);
+    // When a pair of sides is parallel in the photo (e.g. the phone was only tilted forwards),
+    // the focal length can't be measured, so assume a typical phone camera (26 mm equivalent).
+    let f = 0.6 * diag;
+    const den = n2[2] * n3[2];
+    if (Math.abs(den) > 1e-9) {
+      const f2 = -((n2[0] - u0 * n2[2]) * (n3[0] - u0 * n3[2]) + (n2[1] - v0 * n2[2]) * (n3[1] - v0 * n3[2])) / den;
+      if (f2 > 0 && Math.sqrt(f2) > 0.25 * diag && Math.sqrt(f2) < 4 * diag) f = Math.sqrt(f2);
+    }
+    const q = (n) => ((n[0] - u0 * n[2]) / f) ** 2 + ((n[1] - v0 * n[2]) / f) ** 2 + n[2] ** 2;
+    const ar = Math.sqrt(q(n2) / q(n3));
+    return isFinite(ar) && ar / sides > 0.5 && ar / sides < 2 ? ar : sides;
+  }
+  function ksAspect() {
+    const est = estimateAspect(), a = state.keystone.aspect;
+    if (a === 'auto') return est;
+    const r = a === 'a4' ? Math.SQRT2 : a === 'letter' ? 11 / 8.5 : 1;
+    return est >= 1 ? r : 1 / r;
+  }
+  function turnQuad(clockwise) {
+    if (!state.keystone) return;
+    const P = state.keystone.points;
+    state.keystone.points = clockwise
+      ? [P[3], P[0], P[1], P[2]].map(p => ({ x: 1 - p.y, y: p.x }))
+      : [P[1], P[2], P[3], P[0]].map(p => ({ x: p.y, y: 1 - p.x }));
+    state.ksActive = null;
+  }
+  // The photo after quarter turns, at up to 1600 px, for the loupe and the result preview.
+  let srcCache = null, ksResult = null;
+  function frameSource() {
+    if (srcCache && srcCache.quarter === state.quarter && srcCache.img === state.img) return srcCache;
+    const [fw, fh] = frameDims();
+    const k = Math.min(1, 1600 / Math.max(fw, fh));
+    const sw = Math.round(fw * k), sh = Math.round(fh * k);
+    const c = document.createElement('canvas');
+    c.width = sw; c.height = sh;
+    const g = c.getContext('2d');
+    g.translate(sw / 2, sh / 2);
+    g.rotate(state.quarter * Math.PI / 2);
+    const iw = state.img.naturalWidth * k, ih = state.img.naturalHeight * k;
+    g.drawImage(state.img, -iw / 2, -ih / 2, iw, ih);
+    srcCache = { quarter: state.quarter, img: state.img, sw, sh, canvas: c, data: g.getImageData(0, 0, sw, sh).data };
+    return srcCache;
+  }
+  // The stretched result, fitted into W x H CSS px (cached until something changes).
+  function ksResultCanvas(W, H) {
+    const a = ksAspect();
+    let ow = W, oh = W / a;
+    if (oh > H) { oh = H; ow = H * a; }
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const pw = Math.max(1, Math.round(ow * dpr)), ph = Math.max(1, Math.round(oh * dpr));
+    const key = JSON.stringify([state.keystone.points, pw, ph, state.quarter]);
+    if (ksResult && ksResult.key === key) return ksResult;
+    const src = frameSource(), sw = src.sw, sh = src.sh, s = src.data;
+    const [ca, cb, cc, cd, ce, cf, cg, ch] =
+      perspective(pw, ph, state.keystone.points.map(p => [p.x * sw, p.y * sh]));
+    const out = new ImageData(pw, ph), o = out.data;
+    for (let y = 0; y < ph; y++) {
+      const Y = y + .5;
+      for (let x = 0; x < pw; x++) {
+        const X = x + .5, d = cg * X + ch * Y + 1;
+        const sx = clamp((ca * X + cb * Y + cc) / d - .5, 0, sw - 1.001);
+        const sy = clamp((cd * X + ce * Y + cf) / d - .5, 0, sh - 1.001);
+        const x0 = sx | 0, y0 = sy | 0, fx = sx - x0, fy = sy - y0;
+        const i00 = (y0 * sw + x0) * 4, i10 = i00 + 4, i01 = i00 + sw * 4, i11 = i01 + 4;
+        const j = (y * pw + x) * 4;
+        for (let c = 0; c < 3; c++) {
+          const top = s[i00 + c] + (s[i10 + c] - s[i00 + c]) * fx;
+          const bot = s[i01 + c] + (s[i11 + c] - s[i01 + c]) * fx;
+          o[j + c] = top + (bot - top) * fy;
+        }
+        o[j + 3] = 255;
+      }
+    }
+    const c = document.createElement('canvas');
+    c.width = pw; c.height = ph;
+    c.getContext('2d').putImageData(out, 0, 0);
+    ksResult = { key, canvas: c, ow, oh };
+    return ksResult;
+  }
+  const fmtAspect = (a) => a >= 1 ? `${a.toFixed(2)} : 1` : `1 : ${(1 / a).toFixed(2)}`;
+
   // A quarter turn turns the crop with the photo.
   function turnCrop(clockwise) {
     const r = state.crop;
@@ -401,6 +564,8 @@
     state.quarter = 0; state.fine = 0; state.img = null;
     state.crop = null; state.cropMode = false; state.drag = null;
     state.aspect = 'free'; state.aspectSwap = false;
+    state.keystone = null; state.ksPreview = false; state.ksDrag = null; state.ksActive = null;
+    srcCache = null; ksResult = null;
     state.level = true;   // start with "Level by line" on: drawing a line is the quickest way to straighten
     syncControls();
     show('editor');
@@ -464,6 +629,7 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#0a0b0e';
     ctx.fillRect(0, 0, W, H);
+    if (state.keystone) { drawKeystone(W, H, k); return; }
 
     // the crop in canvas px, with the whole frame shown
     const r = currentCrop();
@@ -551,10 +717,101 @@
       ctx.restore();
     }
   }
+  function drawKeystone(W, H, k) {
+    const img = state.img, iw = img.naturalWidth, ih = img.naturalHeight;
+    $('ksInfo').textContent = 'Result ' + fmtAspect(ksAspect());
+    layout = { W, H, crop: null };
+
+    if (state.ksPreview) {
+      const r = ksResultCanvas(W, H);
+      const x = (W - r.ow) / 2, y = (H - r.oh) / 2;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(r.canvas, x, y, r.ow, r.oh);
+      if (state.grid) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+        ctx.lineWidth = 1;
+        for (let i = 1; i < 3; i++) {
+          const gx = Math.round(x + r.ow * i / 3) + .5, gy = Math.round(y + r.oh * i / 3) + .5;
+          ctx.beginPath(); ctx.moveTo(gx, y); ctx.lineTo(gx, y + r.oh); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x + r.ow, gy); ctx.stroke();
+        }
+        ctx.restore();
+      }
+      return;
+    }
+
+    // the photo, turned by quarter turns only
+    ctx.save();
+    ctx.translate(W / 2, H / 2);
+    ctx.rotate(state.quarter * Math.PI / 2);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, -iw * k / 2, -ih * k / 2, iw * k, ih * k);
+    ctx.restore();
+
+    const Q = state.keystone.points.map(p => ({ x: p.x * W, y: p.y * H }));
+    ctx.save();
+    ctx.fillStyle = 'rgba(10,11,14,0.55)';
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    ctx.moveTo(Q[0].x, Q[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(Q[i].x, Q[i].y);
+    ctx.closePath();
+    ctx.fill('evenodd');
+
+    // guide lines across the quadrilateral, in perspective
+    const [ca, cb, cc, cd, ce, cf, cg, ch] = perspective(1, 1, Q.map(p => [p.x, p.y]));
+    const map = (u, v) => { const d = cg * u + ch * v + 1; return [(ca * u + cb * v + cc) / d, (cd * u + ce * v + cf) / d]; };
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const t = i / 4;
+      for (const [a, b] of [[map(t, 0), map(t, 1)], [map(0, t), map(1, t)]]) {
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      }
+    }
+    ctx.strokeStyle = '#ffd27a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(Q[0].x, Q[0].y);
+    for (let i = 1; i < 4; i++) ctx.lineTo(Q[i].x, Q[i].y);
+    ctx.closePath();
+    ctx.stroke();
+
+    // handles
+    Q.forEach((p, i) => {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+      ctx.fillStyle = i === state.ksActive ? 'rgba(138,180,255,0.6)' : 'rgba(255,210,122,0.35)';
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    });
+    ctx.restore();
+
+    // magnifier while dragging a corner, placed away from the corner
+    if (state.ksDrag !== null) {
+      const p = Q[state.ksDrag], src = frameSource();
+      const R = 64, zoom = 4 * W / src.sw;          // canvas px per source px
+      const lx = p.x > W / 2 ? R + 12 : W - R - 12, ly = p.y > H / 2 ? R + 12 : H - R - 12;
+      const sx = p.x / W * src.sw, sy = p.y / H * src.sh;
+      ctx.save();
+      ctx.beginPath(); ctx.arc(lx, ly, R, 0, Math.PI * 2); ctx.clip();
+      ctx.fillStyle = '#0a0b0e'; ctx.fillRect(lx - R, ly - R, 2 * R, 2 * R);
+      ctx.drawImage(src.canvas, sx - R / zoom, sy - R / zoom, 2 * R / zoom, 2 * R / zoom, lx - R, ly - R, 2 * R, 2 * R);
+      ctx.strokeStyle = '#ffd27a'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(lx - R, ly); ctx.lineTo(lx + R, ly); ctx.moveTo(lx, ly - R); ctx.lineTo(lx, ly + R); ctx.stroke();
+      ctx.restore();
+      ctx.beginPath(); ctx.arc(lx, ly, R, 0, Math.PI * 2);
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+    }
+  }
   window.addEventListener('resize', draw);
 
   // ----------------------------------------------------------------- controls
   function setFine(v) {
+    if (state.keystone) return;   // the corners set the tilt
     state.fine = clamp(round1(v), -45, 45);
     if (state.crop && state.img) state.crop = fitCrop(state.crop);
     syncControls();
@@ -573,7 +830,42 @@
     $('cropHint').style.display = state.cropMode ? 'block' : 'none';
     $('aspect').value = state.aspect;
     $('aspectSwap').disabled = state.aspect === 'free' || state.aspect === '1:1';
-    if (!state.cropMode) canvas.style.cursor = '';
+    if (!state.cropMode && !state.keystone) canvas.style.cursor = '';
+    const ks = !!state.keystone;
+    for (const id of ['slider', 'angleInput', 'minus1', 'minus01', 'plus01', 'plus1', 'levelBtn', 'cropBtn', 'edgesBtn']) {
+      $(id).disabled = ks;
+    }
+    $('ksBtn').classList.toggle('on', ks);
+    $('ksBar').hidden = !ks;
+    $('ksHint').style.display = ks && !state.ksPreview ? 'block' : 'none';
+    $('ksPreview').classList.toggle('on', state.ksPreview);
+    $('ksPreview').textContent = state.ksPreview ? 'Edit corners' : 'Show result';
+    if (ks) $('ksAspect').value = state.keystone.aspect;
+    renderKeys();
+  }
+
+  // Shortcuts for the current mode, shown under the controls.
+  function renderKeys() {
+    let list;
+    if (state.keystone && state.ksPreview) {
+      list = [[['P', 'Esc'], 'edit corners'], [['[', ']'], 'turn 90°'], [['G'], 'grid'],
+              [['K'], 'remove perspective'], [['R'], 'reset']];
+    } else if (state.keystone) {
+      list = [[['←', '↑', '→', '↓'], 'nudge corner'], [['Shift'], '×10'], [['P'], 'show result'],
+              [['[', ']'], 'turn 90°'], [['K'], 'remove perspective'], [['R'], 'reset']];
+    } else {
+      list = [[['←', '→'], '±0.1°'], [['Shift', '←', '→'], '±1°'], [['[', ']'], 'turn 90°'],
+              [['L'], state.level ? 'stop levelling' : 'level by line'], [['C'], state.cropMode ? 'finish crop' : 'crop'],
+              [['K'], 'perspective'], [['G'], 'grid'], [['E'], 'cropped edges'], [['R'], 'reset']];
+      if (state.level || state.cropMode) list.push([['Esc'], state.level ? 'stop levelling' : 'finish crop']);
+    }
+    const box = $('keys');
+    box.replaceChildren(...list.map(([keys, label]) => {
+      const item = document.createElement('span');
+      keys.forEach((k) => { const kbd = document.createElement('kbd'); kbd.textContent = k; item.append(kbd); });
+      item.append(' ' + label);
+      return item;
+    }));
   }
   $('slider').addEventListener('input', (e) => setFine(parseFloat(e.target.value)));
   $('slider').addEventListener('pointerdown', () => { state.dragging = true; draw(); });
@@ -584,8 +876,25 @@
   $('minus01').onclick = () => setFine(state.fine - 0.1);
   $('plus01').onclick = () => setFine(state.fine + 0.1);
   $('plus1').onclick = () => setFine(state.fine + 1);
-  $('rotL').onclick = () => { state.quarter = (state.quarter + 3) % 4; turnCrop(false); draw(); };
-  $('rotR').onclick = () => { state.quarter = (state.quarter + 1) % 4; turnCrop(true); draw(); };
+  $('rotL').onclick = () => { state.quarter = (state.quarter + 3) % 4; turnCrop(false); turnQuad(false); draw(); };
+  $('rotR').onclick = () => { state.quarter = (state.quarter + 1) % 4; turnCrop(true); turnQuad(true); draw(); };
+  $('ksBtn').onclick = () => {
+    if (state.keystone) {
+      state.keystone = null;
+    } else {
+      // the corners take over tilt and crop, so start from the untilted photo
+      state.keystone = { points: defaultQuad(), aspect: 'auto' };
+      state.fine = 0; state.crop = null; state.cropMode = false; state.level = false;
+    }
+    state.ksPreview = false; state.ksDrag = null; state.ksActive = null;
+    syncControls(); draw();
+  };
+  $('ksOff').onclick = () => $('ksBtn').click();
+  $('ksPreview').onclick = () => { state.ksPreview = !state.ksPreview; syncControls(); draw(); };
+  $('ksResetPts').onclick = () => {
+    state.keystone.points = defaultQuad(); state.ksActive = null; state.ksPreview = false; syncControls(); draw();
+  };
+  $('ksAspect').onchange = (e) => { state.keystone.aspect = e.target.value; draw(); };
   $('gridBtn').onclick = () => { state.grid = !state.grid; syncControls(); draw(); };
   $('edgesBtn').onclick = () => { state.edges = !state.edges; syncControls(); draw(); };
   $('levelBtn').onclick = () => { state.level = !state.level; if (state.level) state.cropMode = false; syncControls(); draw(); };
@@ -596,6 +905,7 @@
   $('cropReset').onclick = () => { applyAspect(); draw(); };
   $('resetBtn').onclick = () => {
     state.quarter = 0; state.crop = null; state.aspect = 'free'; state.aspectSwap = false;
+    state.keystone = null; state.ksPreview = false; state.ksActive = null;
     setFine(0);
   };
 
@@ -642,7 +952,32 @@
     return R;
   }
 
+  function hitCorner(p, pointerType) {
+    if (!state.keystone || state.ksPreview || !layout) return null;
+    const tol = pointerType === 'touch' ? 30 : 18;
+    let best = null, bestD = tol;
+    state.keystone.points.forEach((q, i) => {
+      const d = Math.hypot(q.x * layout.W - p.x, q.y * layout.H - p.y);
+      if (d <= bestD) { best = i; bestD = d; }
+    });
+    return best;
+  }
+  function moveCorner(i, x, y) {   // x, y as fractions of the frame
+    const P = state.keystone.points.slice();
+    P[i] = { x: clamp(x, 0, 1), y: clamp(y, 0, 1) };
+    if (convex(P)) state.keystone.points = P;
+  }
+
   canvas.addEventListener('pointerdown', (e) => {
+    if (state.keystone) {
+      const i = hitCorner(pos(e), e.pointerType);
+      if (i === null) return;
+      canvas.setPointerCapture(e.pointerId);
+      state.ksDrag = i; state.ksActive = i;
+      e.preventDefault();
+      draw();
+      return;
+    }
     if (state.cropMode) {
       const p = pos(e), handle = hitCrop(p, e.pointerType);
       if (!handle) return;
@@ -660,6 +995,12 @@
   });
   canvas.addEventListener('pointermove', (e) => {
     const p = pos(e);
+    if (state.ksDrag !== null) {
+      moveCorner(state.ksDrag, p.x / layout.W, p.y / layout.H);
+      draw();
+      return;
+    }
+    if (state.keystone) { canvas.style.cursor = hitCorner(p, e.pointerType) !== null ? 'grab' : ''; return; }
     if (state.drag) {
       const d = state.drag;
       const target = proposeCrop(d.start, d.handle, p.x - d.x, p.y - d.y);
@@ -680,8 +1021,9 @@
     state.line.x1 = p.x; state.line.y1 = p.y;
     draw();
   });
-  canvas.addEventListener('pointercancel', () => { state.drag = null; state.line = null; draw(); });
+  canvas.addEventListener('pointercancel', () => { state.drag = null; state.ksDrag = null; state.line = null; draw(); });
   canvas.addEventListener('pointerup', () => {
+    if (state.ksDrag !== null) { state.ksDrag = null; draw(); return; }
     if (state.drag) { state.drag = null; draw(); return; }
     const L = state.line;
     state.line = null;
@@ -702,6 +1044,14 @@
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
     if (e.target.tagName === 'SELECT') return;
     const step = e.shiftKey ? 1 : 0.1;
+    if (state.keystone && state.ksActive !== null && !state.ksPreview && e.key.startsWith('Arrow') && layout) {
+      const q = state.keystone.points[state.ksActive], n = e.shiftKey ? 10 : 1;   // CSS px
+      const dx = { ArrowLeft: -n, ArrowRight: n }[e.key] || 0, dy = { ArrowUp: -n, ArrowDown: n }[e.key] || 0;
+      moveCorner(state.ksActive, q.x + dx / layout.W, q.y + dy / layout.H);
+      draw();
+      e.preventDefault();
+      return;
+    }
     switch (e.key) {
       case 'ArrowLeft': setFine(state.fine - step); break;
       case 'ArrowRight': setFine(state.fine + step); break;
@@ -711,10 +1061,13 @@
       case 'e': case 'E': $('edgesBtn').click(); break;
       case 'l': case 'L': $('levelBtn').click(); break;
       case 'c': case 'C': $('cropBtn').click(); break;
+      case 'k': case 'K': $('ksBtn').click(); break;
+      case 'p': case 'P': if (state.keystone) $('ksPreview').click(); break;
       case 'r': case 'R': $('resetBtn').click(); break;
       case 'Escape':
         if (state.level) $('levelBtn').click();
         else if (state.cropMode) $('cropDone').click();
+        else if (state.ksPreview) $('ksPreview').click();
         break;
       default: return;
     }
@@ -723,20 +1076,23 @@
 
   // ----------------------------------------------------------------- save
   $('saveBtn').onclick = async () => {
-    const angle = round1(totalAngle());
-    const crop = state.crop;
-    if (Math.abs(angle) < 0.05 && !crop) { alert('Nothing to save yet: rotate or crop the photo first.'); return; }
+    const ks = state.keystone;
+    const angle = ks ? state.quarter * 90 : round1(totalAngle());
+    const crop = ks ? null : state.crop;
+    const keystone = ks ? { points: ks.points.map(p => [p.x, p.y]), aspect: ksAspect() } : undefined;
+    if (Math.abs(angle) < 0.05 && !crop && !ks) { alert('Nothing to save yet: rotate or crop the photo first.'); return; }
     $('busy').classList.add('show');
     try {
       const r = await api('/api/straighten', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assetId: state.assetId, angle, crop: crop || undefined }),
+        body: JSON.stringify({ assetId: state.assetId, angle, crop: crop || undefined, keystone }),
       });
       const res = await r.json();
       const what = [];
       if (Math.abs(angle) >= 0.05) what.push(`${angle > 0 ? '+' : ''}${angle}°`);
       if (crop) what.push('custom crop');
+      if (ks) what.push('perspective corrected');
       $('doneText').textContent =
         `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')}). ` +
         'It is in the same albums, and the original is stacked under it.';

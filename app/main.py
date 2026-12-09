@@ -5,6 +5,7 @@ The browser sends the user's own Immich API key with every request
   1. downloads the full-resolution original from Immich,
   2. rotates it by the chosen angle and crops away the empty corners
      (or to the user's own crop, which must stay inside the rotated photo),
+     or, for keystone correction, stretches a chosen quadrilateral to a rectangle,
   3. uploads the result as a new photo (EXIF kept, orientation reset),
   4. copies albums, shared links, favourite and sidecar from the original,
   5. copies tags,
@@ -162,12 +163,67 @@ def custom_crop_box(w: int, h: int, rw: int, rh: int, fine: float, crop: Crop) -
     return left, top, right, bottom
 
 
+Keystone = tuple[list[tuple[float, float]], float]
+
+
+def solve_linear(a: list[list[float]], b: list[float]) -> list[float]:
+    """Solve a x = b by Gaussian elimination with partial pivoting (small systems only)."""
+    n = len(b)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-12:
+            raise CropError("The perspective corners don't form a usable shape")
+        m[col], m[pivot] = m[pivot], m[col]
+        for r in range(n):
+            if r != col:
+                f = m[r][col] / m[col][col]
+                for c in range(col, n + 1):
+                    m[r][c] -= f * m[col][c]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def perspective_coeffs(size: tuple[float, float], quad: list[tuple[float, float]]) -> list[float]:
+    """Coefficients for Image.transform(PERSPECTIVE) mapping an output rectangle of `size`
+    onto `quad` (TL, TR, BR, BL) in the source image."""
+    w, h = size
+    rect = [(0, 0), (w, 0), (w, h), (0, h)]
+    a, b = [], []
+    for (x, y), (sx, sy) in zip(rect, quad):
+        a.append([x, y, 1, 0, 0, 0, -x * sx, -y * sx]); b.append(sx)
+        a.append([0, 0, 0, x, y, 1, -x * sy, -y * sy]); b.append(sy)
+    return solve_linear(a, b)
+
+
+def keystone_image(img: Image.Image, points: list[tuple[float, float]], aspect: float) -> Image.Image:
+    """Stretch the quadrilateral `points` (fractions of the image, TL, TR, BR, BL) to a
+    rectangle with width / height = `aspect`, without losing resolution along either side."""
+    w, h = img.size
+    quad = [(x * w, y * h) for x, y in points]
+    d = math.dist
+    est_w = max(d(quad[0], quad[1]), d(quad[3], quad[2]))
+    est_h = max(d(quad[0], quad[3]), d(quad[1], quad[2]))
+    out_w = max(est_w, est_h * aspect)
+    out_h = out_w / aspect
+    limit = 2 * max(w, h)  # don't blow up a tiny selection into a huge file
+    if max(out_w, out_h) > limit:
+        k = limit / max(out_w, out_h)
+        out_w, out_h = out_w * k, out_h * k
+    size = (max(1, round(out_w)), max(1, round(out_h)))
+    if img.mode not in ("L", "RGB", "RGBA"):
+        img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+    coeffs = perspective_coeffs(size, quad)
+    return img.transform(size, Image.Transform.PERSPECTIVE, coeffs, resample=Image.Resampling.BICUBIC)
+
+
 def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
-                     crop: Crop | None = None) -> tuple[bytes, str, str, tuple[int, int]]:
+                     crop: Crop | None = None, keystone: Keystone | None = None,
+                     ) -> tuple[bytes, str, str, tuple[int, int]]:
     """Rotate clockwise by `angle` degrees, then crop.
 
     Without `crop`, crops to the largest same-aspect rectangle; with it, to that rectangle
-    (see custom_crop_box).
+    (see custom_crop_box). With `keystone`, the photo is only turned by whole quarter turns
+    and then the keystone quadrilateral is stretched to a rectangle (see keystone_image).
 
     Returns (encoded bytes, file extension, mime type, (width, height)).
     """
@@ -194,6 +250,11 @@ def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
     transpose = {1: Image.Transpose.ROTATE_270, 2: Image.Transpose.ROTATE_180, 3: Image.Transpose.ROTATE_90}
     if quarters:
         img = img.transpose(transpose[quarters])
+
+    if keystone is not None:
+        img = keystone_image(img, *keystone)
+        fine = 0.0
+        crop = None
 
     w, h = img.size
     rotate = abs(fine) > 1e-4
@@ -373,18 +434,43 @@ class CropRect(BaseModel):
         return self.x0, self.y0, self.x1, self.y1
 
 
+class KeystoneRequest(BaseModel):
+    """Perspective correction: a quadrilateral that becomes a rectangle."""
+    points: list[tuple[float, float]] = Field(
+        min_length=4, max_length=4,
+        description="Corners TL, TR, BR, BL as fractions of the frame (after 90° turns), from its top-left")
+    aspect: float = Field(gt=0.05, lt=20, description="Width / height of the result")
+
+    @model_validator(mode="after")
+    def _convex(self):
+        if any(not (-1e-3 <= v <= 1 + 1e-3) for p in self.points for v in p):
+            raise ValueError("keystone corners must be inside the photo")
+        p = self.points
+        turns = [(p[(i + 1) % 4][0] - p[i][0]) * (p[(i + 2) % 4][1] - p[(i + 1) % 4][1])
+                 - (p[(i + 1) % 4][1] - p[i][1]) * (p[(i + 2) % 4][0] - p[(i + 1) % 4][0]) for i in range(4)]
+        if not all(t > 0 for t in turns):
+            raise ValueError("keystone corners must form a convex shape, in clockwise order from the top-left")
+        return self
+
+    def as_tuple(self) -> Keystone:
+        return [(min(max(x, 0.0), 1.0), min(max(y, 0.0), 1.0)) for x, y in self.points], self.aspect
+
+
 class StraightenRequest(BaseModel):
     assetId: str
     angle: float = Field(ge=-360, le=360, description="Clockwise rotation in degrees")
     crop: CropRect | None = Field(None, description="Custom crop; omit for the largest same-aspect crop")
+    keystone: KeystoneRequest | None = Field(
+        None, description="Perspective correction; replaces the fine angle and the crop (only 90° turns apply)")
 
 
 @app.post("/api/straighten")
 async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(None)):
     asset_id = _check_id(req.assetId)
-    if abs(req.angle) < 1e-4 and req.crop is None:
+    if abs(req.angle) < 1e-4 and req.crop is None and req.keystone is None:
         raise HTTPException(400, "The angle is 0 and there is no crop, so there is nothing to change")
     crop = req.crop.as_tuple() if req.crop else None
+    keystone = req.keystone.as_tuple() if req.keystone else None
     key = x_immich_key
 
     user = (await immich("GET", "/users/me", key)).json()
@@ -404,13 +490,13 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     used_fallback = False
     try:
         try:
-            data, ext, mime, size = await run_in_threadpool(straighten_image, pixels, original, req.angle, crop)
+            data, ext, mime, size = await run_in_threadpool(straighten_image, pixels, original, req.angle, crop, keystone)
         except UnidentifiedImageError:
             # e.g. RAW files: fall back to Immich's full-size JPEG rendition, if one exists
             try:
                 fullsize = (await immich("GET", f"/assets/{asset_id}/thumbnail", key,
                                          params={"size": "fullsize", "edited": "true"})).content
-                data, ext, mime, size = await run_in_threadpool(straighten_image, fullsize, None, req.angle, crop)
+                data, ext, mime, size = await run_in_threadpool(straighten_image, fullsize, None, req.angle, crop, keystone)
                 used_fallback = True
             except (HTTPException, UnidentifiedImageError) as e:
                 raise HTTPException(415, "Can't read this file format (RAW?), and Immich has no full-size "
@@ -435,8 +521,8 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     new_id = result["id"]
     if result.get("status") == "duplicate":
         raise HTTPException(409, f"Immich says this exact file already exists ({new_id})")
-    log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s)", asset_id, new_id, size[0], size[1], req.angle,
-             "custom" if crop else "auto")
+    log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s, keystone %s)", asset_id, new_id, size[0], size[1],
+             req.angle, "custom" if crop else "auto", "yes" if keystone else "no")
 
     # Everything below is best effort: the new photo exists now, so report problems instead of failing.
     warnings: list[str] = []
