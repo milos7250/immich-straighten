@@ -17,6 +17,8 @@ the original that the user may add to (own albums, shared albums as editor). Ste
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import logging
 import math
@@ -27,9 +29,9 @@ from pathlib import Path
 import json
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
@@ -57,12 +59,40 @@ Image.MAX_IMAGE_PIXELS = int(os.environ.get("MAX_IMAGE_PIXELS", "400000000"))
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 STATIC_DIR = Path(__file__).parent / "static"
 
+# The page is served from memory, so the hash in its Content-Security-Policy always matches
+# the inline script actually sent. Only that script may run; anything injected is blocked.
+INDEX_HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+_inline_script = re.search(r"<script>(.*?)</script>", INDEX_HTML, re.S).group(1)
+_script_hash = base64.b64encode(hashlib.sha256(_inline_script.encode("utf-8")).digest()).decode()
+PAGE_CSP = "; ".join([
+    "default-src 'none'",
+    f"script-src 'sha256-{_script_hash}'",   # only the page's own script
+    "style-src 'unsafe-inline'",             # its <style> block and style="" attributes
+    "img-src 'self' blob:",                  # the preview is shown from a blob: URL
+    "connect-src 'self'",                    # fetch() to this server only
+    "frame-ancestors 'none'",                # can't be framed by other sites (clickjacking)
+    "base-uri 'none'",
+    "form-action 'none'",
+])
+
 ORIENTATION = 0x0112
 EXIF_IFD = 0x8769
 PIXEL_X = 0xA002
 PIXEL_Y = 0xA003
 
 app = FastAPI(title="immich-straighten", docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if response.headers.get("content-type", "").startswith("text/html"):
+        response.headers["Content-Security-Policy"] = PAGE_CSP
+        response.headers["X-Frame-Options"] = "DENY"
+    return response
+
 client = httpx.AsyncClient(base_url=f"{IMMICH_URL}/api", timeout=httpx.Timeout(300, connect=10))
 
 
@@ -85,7 +115,9 @@ async def immich(method: str, path: str, key: str | None, **kwargs) -> httpx.Res
     try:
         r = await client.request(method, path, headers=_headers(key), **kwargs)
     except httpx.HTTPError as e:
-        raise HTTPException(502, f"Could not reach Immich at {IMMICH_URL}: {e}") from e
+        # Details (including the internal address) go to the log, not to the browser.
+        log.error("Could not reach Immich at %s: %r", IMMICH_URL, e)
+        raise HTTPException(502, "Could not reach Immich. The server log has the details.") from e
     if r.status_code >= 400:
         status = r.status_code if r.status_code in (400, 401, 403, 404) else 502
         try:
@@ -306,7 +338,7 @@ def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
 
 @app.get("/", include_in_schema=False)
 async def index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+    return Response(INDEX_HTML, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/healthz", include_in_schema=False)

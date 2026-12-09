@@ -502,10 +502,13 @@
   // ----------------------------------------------------------------- setup / key
   function buildBookmarklet() {
     const target = location.origin + location.pathname.replace(/[^/]*$/, '');
-    const code = "javascript:(()=>{const m=location.pathname.match(/photos\\/([0-9a-f-]{36})/i);" +
+    // The address goes in as a JSON string literal, and the whole thing is percent-encoded
+    // (browsers decode javascript: URLs before running them), so no character in it can
+    // break out of the string.
+    const code = "(()=>{const m=location.pathname.match(/photos\\/([0-9a-f-]{36})/i);" +
       "if(!m){alert('Open a photo in Immich first');return}" +
-      "window.open('" + target + "?asset='+m[1],'_blank')})()";
-    $('bookmarklet').href = code;
+      "window.open(" + JSON.stringify(target + '?asset=') + "+m[1],'_blank')})()";
+    $('bookmarklet').href = 'javascript:' + encodeURIComponent(code);
   }
   async function checkKey() {
     const r = await api('/api/me');

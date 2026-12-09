@@ -4,6 +4,19 @@ services:
     image: immich-straighten:latest
     container_name: immich-straighten
     restart: unless-stopped
+    # Hardening: the service decodes photos that other people may have uploaded (shared albums,
+    # partner sharing), so give it as little as possible to work with if a decoder bug is ever hit.
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+    # Big photos need room: decoding, rotating and re-encoding a 50 MP photo takes about 1 GB.
+    # Raise this if saving very large photos fails with the container being restarted.
+    mem_limit: 3g
     environment:
       IMMICH_URL: http://immich_server:2283
       IMMICH_PUBLIC_URL: https://immich.${DOMAIN}
