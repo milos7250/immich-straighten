@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Straighten · Immich</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #181b22; --panel2: #20242d; --line: #2c313c;
+    --text: #e8eaef; --muted: #9aa1ad; --accent: #8ab4ff; --accent-ink: #0b1a33;
+    --danger: #ff8a80; --ok: #8be0a4;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    border-bottom: 1px solid var(--line); background: var(--panel); min-height: 52px;
+  }
+  header h1 { font-size: 16px; font-weight: 600; margin: 0; white-space: nowrap; }
+  header .file { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  button, .btn {
+    font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 12px; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  }
+  button:hover, .btn:hover { border-color: #47505f; }
+  button:focus-visible, input:focus-visible, .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary, .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button.on { background: #2b3a55; border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  input[type=text], input[type=password], input[type=number], select {
+    font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px;
+  }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .view { display: none; flex: 1; min-height: 0; }
+  .view.active { display: flex; }
+
+  /* card views */
+  .card-wrap { align-items: flex-start; justify-content: center; overflow: auto; padding: 32px 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 24px; max-width: 620px; width: 100%; }
+  .card h2 { margin: 0 0 8px; font-size: 20px; }
+  .card p { color: var(--muted); margin: 8px 0; }
+  .card code { background: var(--panel2); padding: 1px 6px; border-radius: 5px; font-size: 13px; color: var(--text); }
+  .row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  .row input { flex: 1; min-width: 200px; }
+  .msg { margin-top: 12px; min-height: 1.4em; }
+  .msg.err { color: var(--danger); }
+  .msg.ok { color: var(--ok); }
+  .bookmarklet {
+    display: inline-block; margin-top: 10px; padding: 8px 14px; border-radius: 8px;
+    background: var(--accent); color: var(--accent-ink); font-weight: 600; text-decoration: none; cursor: grab;
+  }
+  hr { border: 0; border-top: 1px solid var(--line); margin: 22px 0; }
+  ul.perms { color: var(--muted); margin: 6px 0 0; padding-left: 20px; columns: 2; }
+
+  /* editor */
+  #editor { flex-direction: column; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 16px; position: relative; }
+  #canvas { display: block; touch-action: none; border-radius: 2px; }
+  #canvas.level { cursor: crosshair; }
+  #loading { position: absolute; color: var(--muted); }
+  .hint { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: #000a; padding: 5px 12px; border-radius: 20px; font-size: 13px; pointer-events: none; display: none; }
+  .controls { background: var(--panel); border-top: 1px solid var(--line); padding: 12px 16px 14px; }
+  .dial { display: flex; align-items: center; gap: 10px; max-width: 900px; margin: 0 auto; }
+  .slider-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .slider-wrap input[type=range] { width: 100%; margin: 0; accent-color: var(--accent); height: 28px; }
+  .angle { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; min-width: 92px; text-align: center; }
+  .angle input { width: 92px; text-align: center; font-size: 18px; font-weight: 600; padding: 4px 6px; }
+  .ticks { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; padding: 0 2px; }
+  .ticks span { width: 0; display: flex; justify-content: center; white-space: nowrap; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
+  .toolbar .sep { width: 1px; background: var(--line); margin: 0 4px; }
+  .toolbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .toolbar select { padding: 6px 8px; }
+  .spacer { flex: 1; }
+  #busy { position: fixed; inset: 0; background: #000b; display: none; align-items: center; justify-content: center; z-index: 10; flex-direction: column; gap: 14px; }
+  #busy.show { display: flex; }
+  .spinner { width: 38px; height: 38px; border: 4px solid #fff3; border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .warn { color: #ffd27a; font-size: 14px; }
+  @media (max-width: 640px) {
+    .dial { flex-wrap: wrap; justify-content: center; gap: 8px; }
+    .angle { order: -1; width: 100%; display: flex; justify-content: center; }
+    #minus1, #plus1 { display: none; }
+    .ticks { font-size: 10px; }
+    header .file { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Straighten</h1>
+  <span class="file" id="fileName"></span>
+  <a class="btn ghost" id="backLink" href="#" hidden>Back to Immich</a>
+  <button class="ghost" id="settingsBtn" title="API key and bookmarklet">Settings</button>
+</header>
+
+<main>
+  <!-- API key -->
+  <section class="view card-wrap" id="setup">
+    <div class="card">
+      <h2>Connect to Immich</h2>
+      <p>Paste an Immich API key. It's kept only in this browser and sent to Immich with each request; the server never stores it.</p>
+      <p>Create one in Immich under <a class="link" id="keysLink" href="#" target="_blank" rel="noopener" style="color:var(--accent)">Account Settings → API Keys</a> with these permissions:</p>
+      <ul class="perms">
+        <li><code>user.read</code></li><li><code>asset.read</code></li><li><code>asset.view</code></li>
+        <li><code>asset.download</code></li><li><code>asset.upload</code></li><li><code>asset.update</code></li>
+        <li><code>asset.copy</code></li><li><code>stack.create</code></li><li><code>tag.asset</code></li>
+      </ul>
+      <div class="row">
+        <input type="password" id="keyInput" placeholder="Immich API key" autocomplete="off">
+        <button class="primary" id="keySave">Connect</button>
+      </div>
+      <div class="msg" id="keyMsg"></div>
+      <div id="keyCurrent" hidden>
+        <hr>
+        <p>Connected as <strong id="whoami"></strong>. <button class="ghost" id="keyForget">Forget key</button></p>
+      </div>
+      <hr>
+      <h2 style="font-size:17px">Bookmarklet</h2>
+      <p>Drag this button to your bookmarks bar. Then, while looking at a photo in Immich, click it to open that photo here.</p>
+      <a class="bookmarklet" id="bookmarklet" href="#" title="Drag me to your bookmarks bar">Straighten</a>
+      <p id="hotkeyNote" hidden>If your server is set up for it, you can also press <code id="hotkeyName"></code> while viewing a photo in Immich.</p>
+      <div class="row" id="continueRow" hidden><button class="primary" id="continueBtn">Continue</button></div>
+    </div>
+  </section>
+
+  <!-- choose a photo -->
+  <section class="view card-wrap" id="pick">
+    <div class="card">
+      <h2>Which photo?</h2>
+      <p>Paste the link of a photo from Immich (or just its ID). On a computer, the bookmarklet from <a href="#" id="pickSettings" style="color:var(--accent)">Settings</a> does this for you.</p>
+      <div class="row">
+        <input type="text" id="pickInput" placeholder="https://…/photos/3f2a9c1e-…">
+        <button class="primary" id="pickGo">Open</button>
+      </div>
+      <div class="msg err" id="pickMsg"></div>
+    </div>
+  </section>
+
+  <!-- editor -->
+  <section class="view" id="editor">
+    <div id="stage">
+      <div id="loading">Loading preview…</div>
+      <canvas id="canvas" aria-label="Photo preview"></canvas>
+      <div class="hint" id="levelHint">Drag along a line that should be level or upright</div>
+      <div class="hint" id="cropHint">Drag a corner or edge to crop, or drag inside to move</div>
+    </div>
+    <div class="controls">
+      <div class="dial">
+        <button id="minus1" title="−1° (Shift+←)">−1°</button>
+        <button id="minus01" title="−0.1° (←)">−0.1</button>
+        <div class="slider-wrap">
+          <input type="range" id="slider" min="-45" max="45" step="0.1" value="0" aria-label="Straighten angle">
+          <div class="ticks"><span>−45°</span><span>−30°</span><span>−15°</span><span>0°</span><span>15°</span><span>30°</span><span>45°</span></div>
+        </div>
+        <button id="plus01" title="+0.1° (→)">+0.1</button>
+        <button id="plus1" title="+1° (Shift+→)">+1°</button>
+        <div class="angle"><input type="number" id="angleInput" min="-45" max="45" step="0.1" value="0" aria-label="Angle in degrees"></div>
+      </div>
+      <div class="toolbar">
+        <button id="rotL" title="Rotate 90° left ([)">⟲ 90°</button>
+        <button id="rotR" title="Rotate 90° right (])">⟳ 90°</button>
+        <span class="sep"></span>
+        <button id="levelBtn" title="Draw a line to level (L)">Level by line</button>
+        <button id="gridBtn" class="on" title="Grid (G)">Grid</button>
+        <button id="edgesBtn" class="on" title="Show the parts that get cropped (E)">Show cropped edges</button>
+        <button id="cropBtn" title="Adjust the crop (C)">Crop</button>
+        <span class="sep"></span>
+        <button id="resetBtn" title="Reset (R)">Reset</button>
+        <button class="primary" id="saveBtn">Save as new photo</button>
+      </div>
+      <div class="toolbar" id="cropBar" hidden>
+        <label>Aspect
+          <select id="aspect">
+            <option value="free">Free</option>
+            <option value="orig">Original</option>
+            <option value="1:1">Square</option>
+            <option value="4:3">4:3</option>
+            <option value="3:2">3:2</option>
+            <option value="16:9">16:9</option>
+            <option value="5:4">5:4</option>
+          </select>
+        </label>
+        <button id="aspectSwap" title="Swap portrait and landscape">⇄ Portrait / landscape</button>
+        <button id="cropReset" title="Largest crop that fits">Reset crop</button>
+        <button id="cropDone" title="Finish cropping (C or Esc)">Done</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- done -->
+  <section class="view card-wrap" id="done">
+    <div class="card">
+      <h2>Saved</h2>
+      <p id="doneText"></p>
+      <div id="doneWarnings"></div>
+      <div class="row">
+        <a class="btn primary" id="openNew" href="#">Open in Immich</a>
+        <button id="again">Adjust again</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="busy"><div class="spinner"></div><div>Straightening the full-resolution photo…</div></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const KEY = 'immich-straighten-key';
+  const state = {
+    key: localStorage.getItem(KEY) || '',
+    immichUrl: '',
+    assetId: null,
+    img: null,
+    quarter: 0,   // 0..3 clockwise quarter turns
+    fine: 0,      // -45..45 degrees, clockwise
+    grid: true,
+    edges: true,
+    level: false,
+    dragging: false,
+    line: null,   // {x0,y0,x1,y1} in CSS px while drawing
+    // Custom crop, or null for the automatic one (largest same-aspect crop). Edges are offsets
+    // from the centre in fractions of the frame (after quarter turns): {x0,y0,x1,y1}.
+    crop: null,
+    cropMode: false,
+    aspect: 'free',
+    aspectSwap: false,
+    drag: null,   // {handle, x, y, start} while dragging the crop
+  };
+
+  // ----------------------------------------------------------------- helpers
+  async function api(path, opts = {}) {
+    const headers = Object.assign({ 'X-Immich-Key': state.key }, opts.headers || {});
+    const r = await fetch(path, Object.assign({}, opts, { headers }));
+    if (!r.ok) {
+      let msg = r.statusText;
+      try { msg = (await r.json()).detail || msg; } catch (_) {}
+      const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      err.status = r.status;
+      throw err;
+    }
+    return r;
+  }
+  function show(view) {
+    document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === view));
+    if (view === 'editor') requestAnimationFrame(draw);
+  }
+  function parseAssetId(text) {
+    const m = String(text || '').match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/ig);
+    return m ? m[m.length - 1].toLowerCase() : null;  // last UUID: /albums/<a>/photos/<asset>
+  }
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const round1 = (v) => Math.round(v * 10) / 10;
+  function cropScale(w, h, deg) {
+    const t = Math.abs(deg) * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
+    return Math.max(c + (h / w) * s, c + (w / h) * s);
+  }
+  const totalAngle = () => state.quarter * 90 + state.fine;
+
+  // ----------------------------------------------------------------- crop geometry
+  function frameDims() {
+    const iw = state.img.naturalWidth, ih = state.img.naturalHeight;
+    return state.quarter % 2 ? [ih, iw] : [iw, ih];
+  }
+  const scaleRect = (r, f) => ({ x0: r.x0 * f, y0: r.y0 * f, x1: r.x1 * f, y1: r.y1 * f });
+  const lerpRect = (a, b, t) => ({
+    x0: a.x0 + (b.x0 - a.x0) * t, y0: a.y0 + (b.y0 - a.y0) * t,
+    x1: a.x1 + (b.x1 - a.x1) * t, y1: a.y1 + (b.y1 - a.y1) * t,
+  });
+  // Is the crop (optionally scaled about the centre) entirely inside the rotated photo?
+  function cropInside(r, f = 1) {
+    const [fw, fh] = frameDims();
+    const t = state.fine * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
+    for (const nx of [r.x0, r.x1]) for (const ny of [r.y0, r.y1]) {
+      const X = nx * f * fw, Y = ny * f * fh;
+      const u = X * c + Y * s, v = -X * s + Y * c;   // undo the clockwise rotation
+      if (Math.abs(u) > fw / 2 * 1.000001 || Math.abs(v) > fh / 2 * 1.000001) return false;
+    }
+    return true;
+  }
+  // Largest f in [0, 1] for which ok(f) holds, assuming ok(0).
+  function search(ok) {
+    if (ok(1)) return 1;
+    let lo = 0, hi = 1;
+    for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (ok(m)) lo = m; else hi = m; }
+    return lo;
+  }
+  // Shrink a crop towards the centre until it fits (keeps its aspect ratio).
+  const fitCrop = (r) => scaleRect(r, search((f) => cropInside(r, f)));
+  // Go from a crop that fits towards `to` as far as still fits.
+  const towards = (from, to) => lerpRect(from, to, search((t) => cropInside(lerpRect(from, to, t))));
+  function autoCrop() {
+    const [fw, fh] = frameDims();
+    const a = 0.5 / cropScale(fw, fh, state.fine);
+    return { x0: -a, y0: -a, x1: a, y1: a };
+  }
+  const currentCrop = () => state.crop || autoCrop();
+  // Width / height in pixels that the crop is locked to, or null for free.
+  function aspectRatio() {
+    if (state.aspect === 'free') return null;
+    const [fw, fh] = frameDims();
+    let r;
+    if (state.aspect === 'orig') r = fw / fh;
+    else {
+      const [a, b] = state.aspect.split(':').map(Number);
+      r = fw >= fh ? Math.max(a, b) / Math.min(a, b) : Math.min(a, b) / Math.max(a, b);
+    }
+    return state.aspectSwap ? 1 / r : r;
+  }
+  // Reset the crop to the largest one with the chosen aspect ratio.
+  function applyAspect() {
+    const r = aspectRatio();
+    if (!r || (state.aspect === 'orig' && !state.aspectSwap)) { state.crop = null; return; }
+    const [fw, fh] = frameDims();
+    const w = fw / fh > r ? fh * r : fw, h = w / r;
+    state.crop = fitCrop({ x0: -w / fw / 2, y0: -h / fh / 2, x1: w / fw / 2, y1: h / fh / 2 });
+  }
+  // A quarter turn turns the crop with the photo.
+  function turnCrop(clockwise) {
+    const r = state.crop;
+    if (!r) return;
+    state.crop = clockwise
+      ? { x0: -r.y1, x1: -r.y0, y0: r.x0, y1: r.x1 }
+      : { x0: r.y0, x1: r.y1, y0: -r.x1, y1: -r.x0 };
+  }
+
+  // ----------------------------------------------------------------- setup / key
+  function buildBookmarklet() {
+    const target = location.origin + location.pathname.replace(/[^/]*$/, '');
+    const code = "javascript:(()=>{const m=location.pathname.match(/photos\\/([0-9a-f-]{36})/i);" +
+      "if(!m){alert('Open a photo in Immich first');return}" +
+      "window.open('" + target + "?asset='+m[1],'_blank')})()";
+    $('bookmarklet').href = code;
+  }
+  async function checkKey() {
+    const r = await api('/api/me');
+    return r.json();
+  }
+  async function showSetup(msg) {
+    show('setup');
+    $('keyMsg').textContent = msg || '';
+    $('keyMsg').className = 'msg' + (msg ? ' err' : '');
+    $('continueRow').hidden = !state.key;
+    if (state.key) {
+      try {
+        const me = await checkKey();
+        $('whoami').textContent = me.name || me.email;
+        $('keyCurrent').hidden = false;
+      } catch (_) { $('keyCurrent').hidden = true; }
+    } else {
+      $('keyCurrent').hidden = true;
+    }
+  }
+  $('keySave').onclick = async () => {
+    const k = $('keyInput').value.trim();
+    if (!k) return;
+    state.key = k;
+    try {
+      const me = await checkKey();
+      localStorage.setItem(KEY, k);
+      $('keyInput').value = '';
+      $('keyMsg').textContent = 'Connected as ' + (me.name || me.email) + '.';
+      $('keyMsg').className = 'msg ok';
+      $('whoami').textContent = me.name || me.email;
+      $('keyCurrent').hidden = false;
+      $('continueRow').hidden = false;
+    } catch (e) {
+      state.key = localStorage.getItem(KEY) || '';
+      $('keyMsg').textContent = 'That key did not work: ' + e.message;
+      $('keyMsg').className = 'msg err';
+    }
+  };
+  $('keyInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('keySave').click(); });
+  $('keyForget').onclick = () => { localStorage.removeItem(KEY); state.key = ''; showSetup(); };
+  $('continueBtn').onclick = () => route();
+  $('settingsBtn').onclick = () => showSetup();
+  $('pickSettings').onclick = (e) => { e.preventDefault(); showSetup(); };
+
+  // ----------------------------------------------------------------- pick
+  $('pickGo').onclick = () => {
+    const id = parseAssetId($('pickInput').value);
+    if (!id) { $('pickMsg').textContent = "Couldn't find a photo ID in that."; return; }
+    history.replaceState(null, '', '?asset=' + id);
+    openAsset(id);
+  };
+  $('pickInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('pickGo').click(); });
+
+  // ----------------------------------------------------------------- open a photo
+  async function openAsset(id) {
+    state.assetId = id;
+    state.quarter = 0; state.fine = 0; state.img = null;
+    state.crop = null; state.cropMode = false; state.drag = null;
+    state.aspect = 'free'; state.aspectSwap = false;
+    state.level = true;   // start with "Level by line" on: drawing a line is the quickest way to straighten
+    syncControls();
+    show('editor');
+    $('loading').style.display = 'block';
+    $('loading').textContent = 'Loading preview…';
+    $('canvas').style.visibility = 'hidden';
+    $('saveBtn').disabled = true;
+    $('backLink').hidden = false;
+    $('backLink').href = state.immichUrl + '/photos/' + id;
+    try {
+      const info = await (await api('/api/asset/' + id)).json();
+      $('fileName').textContent = info.fileName || '';
+      document.title = 'Straighten · ' + (info.fileName || 'Immich');
+      if (info.type !== 'IMAGE') throw new Error('This is a video. Only photos can be straightened.');
+      const blob = await (await api('/api/preview/' + id)).blob();
+      const img = new Image();
+      img.src = URL.createObjectURL(blob);
+      await img.decode();
+      state.img = img;
+      $('loading').style.display = 'none';
+      $('canvas').style.visibility = 'visible';
+      if (!info.mine) {
+        $('loading').style.display = 'block';
+        $('loading').textContent = '';
+        $('saveBtn').disabled = true;
+        $('saveBtn').title = "This photo belongs to someone else, so it can't be saved from your account";
+        $('fileName').textContent += '  (shared with you: preview only)';
+      } else {
+        $('saveBtn').disabled = false;
+        $('saveBtn').title = '';
+      }
+      draw();
+    } catch (e) {
+      if (e.status === 401) return showSetup('Your API key was rejected. Please paste a new one.');
+      $('loading').style.display = 'block';
+      $('loading').textContent = e.message;
+    }
+  }
+
+  // ----------------------------------------------------------------- drawing
+  const canvas = $('canvas');
+  const ctx = canvas.getContext('2d');
+  let layout = null;
+
+  function draw() {
+    const img = state.img;
+    if (!img || !$('editor').classList.contains('active')) return;
+    const stage = $('stage');
+    const pad = 32;
+    const availW = Math.max(50, stage.clientWidth - pad), availH = Math.max(50, stage.clientHeight - pad);
+    const iw = img.naturalWidth, ih = img.naturalHeight;
+    const odd = state.quarter % 2 === 1;
+    const fw = odd ? ih : iw, fh = odd ? iw : ih;           // frame after quarter turns
+    const k = Math.min(availW / fw, availH / fh);
+    const W = Math.round(fw * k), H = Math.round(fh * k);
+    const dpr = window.devicePixelRatio || 1;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+      canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0a0b0e';
+    ctx.fillRect(0, 0, W, H);
+
+    // the crop in canvas px, with the whole frame shown
+    const r = currentCrop();
+    const C = { x: W / 2 + r.x0 * W, y: H / 2 + r.y0 * H, w: (r.x1 - r.x0) * W, h: (r.y1 - r.y0) * H };
+    const showAll = state.edges || state.cropMode;
+    const z = showAll ? 1 : Math.min(W / C.w, H / C.h);
+    // where the crop is drawn: in place, or zoomed to fill the canvas
+    const D = showAll ? C : { x: (W - C.w * z) / 2, y: (H - C.h * z) / 2, w: C.w * z, h: C.h * z };
+    layout = { W, H, crop: D };
+
+    // image: rotated around the centre; without edges, zoomed so the crop fills the canvas
+    ctx.save();
+    if (!showAll) {
+      ctx.beginPath(); ctx.rect(D.x, D.y, D.w, D.h); ctx.clip();
+    }
+    ctx.translate(W / 2, H / 2);
+    ctx.scale(z, z);
+    if (!showAll) ctx.translate(W / 2 - (C.x + C.w / 2), H / 2 - (C.y + C.h / 2));
+    ctx.rotate(totalAngle() * Math.PI / 180);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, -iw * k / 2, -ih * k / 2, iw * k, ih * k);
+    ctx.restore();
+
+    // crop rectangle
+    const cx = D.x, cy = D.y, cw = D.w, ch = D.h;
+    if (showAll && (Math.abs(state.fine) > 1e-6 || state.crop || state.cropMode)) {
+      ctx.save();
+      ctx.fillStyle = 'rgba(10,11,14,0.62)';
+      ctx.beginPath();
+      ctx.rect(0, 0, W, H);
+      ctx.rect(cx, cy, cw, ch);
+      ctx.fill('evenodd');
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(cx + .75, cy + .75, cw - 1.5, ch - 1.5);
+      ctx.restore();
+    }
+
+    // crop handles
+    if (state.cropMode) {
+      ctx.save();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'square';
+      const L = Math.min(20, cw / 3, ch / 3);
+      for (const [x, y, dx, dy] of [[cx, cy, 1, 1], [cx + cw, cy, -1, 1], [cx, cy + ch, 1, -1], [cx + cw, cy + ch, -1, -1]]) {
+        ctx.beginPath(); ctx.moveTo(x + dx * L, y); ctx.lineTo(x, y); ctx.lineTo(x, y + dy * L); ctx.stroke();
+      }
+      if (!aspectRatio()) {
+        const m = Math.min(12, cw / 4, ch / 4);
+        ctx.beginPath();
+        ctx.moveTo(cx + cw / 2 - m, cy); ctx.lineTo(cx + cw / 2 + m, cy);
+        ctx.moveTo(cx + cw / 2 - m, cy + ch); ctx.lineTo(cx + cw / 2 + m, cy + ch);
+        ctx.moveTo(cx, cy + ch / 2 - m); ctx.lineTo(cx, cy + ch / 2 + m);
+        ctx.moveTo(cx + cw, cy + ch / 2 - m); ctx.lineTo(cx + cw, cy + ch / 2 + m);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // grid
+    if (state.grid || state.dragging) {
+      ctx.save();
+      const dense = state.dragging || state.grid;
+      const n = dense ? 9 : 3;
+      for (let i = 1; i < n; i++) {
+        const major = (i * 3) % n === 0;
+        ctx.strokeStyle = major ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.22)';
+        ctx.lineWidth = 1;
+        const x = Math.round(cx + cw * i / n) + .5, y = Math.round(cy + ch * i / n) + .5;
+        ctx.beginPath(); ctx.moveTo(x, cy); ctx.lineTo(x, cy + ch); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(cx, y); ctx.lineTo(cx + cw, y); ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // level line being drawn
+    if (state.line) {
+      const L = state.line;
+      ctx.save();
+      ctx.strokeStyle = '#ffd27a'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.moveTo(L.x0, L.y0); ctx.lineTo(L.x1, L.y1); ctx.stroke();
+      ctx.fillStyle = '#ffd27a';
+      for (const [x, y] of [[L.x0, L.y0], [L.x1, L.y1]]) { ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill(); }
+      ctx.restore();
+    }
+  }
+  window.addEventListener('resize', draw);
+
+  // ----------------------------------------------------------------- controls
+  function setFine(v) {
+    state.fine = clamp(round1(v), -45, 45);
+    if (state.crop && state.img) state.crop = fitCrop(state.crop);
+    syncControls();
+    draw();
+  }
+  function syncControls() {
+    $('slider').value = state.fine;
+    if (document.activeElement !== $('angleInput')) $('angleInput').value = state.fine.toFixed(1);
+    $('gridBtn').classList.toggle('on', state.grid);
+    $('edgesBtn').classList.toggle('on', state.edges);
+    $('levelBtn').classList.toggle('on', state.level);
+    canvas.classList.toggle('level', state.level);
+    $('levelHint').style.display = state.level ? 'block' : 'none';
+    $('cropBtn').classList.toggle('on', state.cropMode);
+    $('cropBar').hidden = !state.cropMode;
+    $('cropHint').style.display = state.cropMode ? 'block' : 'none';
+    $('aspect').value = state.aspect;
+    $('aspectSwap').disabled = state.aspect === 'free' || state.aspect === '1:1';
+    if (!state.cropMode) canvas.style.cursor = '';
+  }
+  $('slider').addEventListener('input', (e) => setFine(parseFloat(e.target.value)));
+  $('slider').addEventListener('pointerdown', () => { state.dragging = true; draw(); });
+  window.addEventListener('pointerup', () => { if (state.dragging) { state.dragging = false; draw(); } });
+  $('angleInput').addEventListener('change', (e) => setFine(parseFloat(e.target.value) || 0));
+  $('angleInput').addEventListener('blur', syncControls);
+  $('minus1').onclick = () => setFine(state.fine - 1);
+  $('minus01').onclick = () => setFine(state.fine - 0.1);
+  $('plus01').onclick = () => setFine(state.fine + 0.1);
+  $('plus1').onclick = () => setFine(state.fine + 1);
+  $('rotL').onclick = () => { state.quarter = (state.quarter + 3) % 4; turnCrop(false); draw(); };
+  $('rotR').onclick = () => { state.quarter = (state.quarter + 1) % 4; turnCrop(true); draw(); };
+  $('gridBtn').onclick = () => { state.grid = !state.grid; syncControls(); draw(); };
+  $('edgesBtn').onclick = () => { state.edges = !state.edges; syncControls(); draw(); };
+  $('levelBtn').onclick = () => { state.level = !state.level; if (state.level) state.cropMode = false; syncControls(); draw(); };
+  $('cropBtn').onclick = () => { state.cropMode = !state.cropMode; if (state.cropMode) state.level = false; syncControls(); draw(); };
+  $('cropDone').onclick = () => { state.cropMode = false; syncControls(); draw(); };
+  $('aspect').onchange = (e) => { state.aspect = e.target.value; state.aspectSwap = false; if (state.img) applyAspect(); syncControls(); draw(); };
+  $('aspectSwap').onclick = () => { state.aspectSwap = !state.aspectSwap; applyAspect(); draw(); };
+  $('cropReset').onclick = () => { applyAspect(); draw(); };
+  $('resetBtn').onclick = () => {
+    state.quarter = 0; state.crop = null; state.aspect = 'free'; state.aspectSwap = false;
+    setFine(0);
+  };
+
+  function pos(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  // crop: which handle is under the pointer
+  const CURSORS = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', nw: 'nwse-resize',
+                    se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize', move: 'move' };
+  function hitCrop(p, pointerType) {
+    const D = layout && layout.crop;
+    if (!D) return null;
+    const tol = pointerType === 'touch' ? 24 : 12;
+    if (p.x < D.x - tol || p.x > D.x + D.w + tol || p.y < D.y - tol || p.y > D.y + D.h + tol) return null;
+    const v = Math.abs(p.y - D.y) <= tol ? 'n' : Math.abs(p.y - (D.y + D.h)) <= tol ? 's' : '';
+    const h = Math.abs(p.x - D.x) <= tol ? 'w' : Math.abs(p.x - (D.x + D.w)) <= tol ? 'e' : '';
+    if (v && h) return v + h;
+    if ((v || h) && !aspectRatio()) return v || h;
+    if (p.x > D.x && p.x < D.x + D.w && p.y > D.y && p.y < D.y + D.h) return 'move';
+    return null;
+  }
+  // The crop the pointer asks for: the start crop with the dragged edges moved by (dx, dy) CSS px.
+  function proposeCrop(S, handle, dx, dy) {
+    const { W, H } = layout;
+    const dnx = dx / W, dny = dy / H;
+    if (handle === 'move') return { x0: S.x0 + dnx, x1: S.x1 + dnx, y0: S.y0 + dny, y1: S.y1 + dny };
+    const R = { ...S };
+    const minW = 24 / W, minH = 24 / H;   // keep at least 24 CSS px, and don't let edges cross
+    if (handle.includes('w')) R.x0 = Math.min(S.x0 + dnx, S.x1 - minW);
+    if (handle.includes('e')) R.x1 = Math.max(S.x1 + dnx, S.x0 + minW);
+    if (handle.includes('n')) R.y0 = Math.min(S.y0 + dny, S.y1 - minH);
+    if (handle.includes('s')) R.y1 = Math.max(S.y1 + dny, S.y0 + minH);
+    const ratio = aspectRatio();
+    if (ratio && handle.length === 2) {
+      // keep the opposite corner, and follow whichever side the pointer pulls further
+      const [fw, fh] = frameDims();
+      let w = (R.x1 - R.x0) * fw, h = (R.y1 - R.y0) * fh;
+      if (w / h > ratio) h = w / ratio; else w = h * ratio;
+      if (handle.includes('w')) R.x0 = R.x1 - w / fw; else R.x1 = R.x0 + w / fw;
+      if (handle.includes('n')) R.y0 = R.y1 - h / fh; else R.y1 = R.y0 + h / fh;
+    }
+    return R;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (state.cropMode) {
+      const p = pos(e), handle = hitCrop(p, e.pointerType);
+      if (!handle) return;
+      canvas.setPointerCapture(e.pointerId);
+      if (!state.crop) state.crop = autoCrop();
+      state.drag = { handle, x: p.x, y: p.y, start: { ...state.crop } };
+      e.preventDefault();
+      return;
+    }
+    if (!state.level) return;
+    canvas.setPointerCapture(e.pointerId);
+    const p = pos(e);
+    state.line = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+    draw();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const p = pos(e);
+    if (state.drag) {
+      const d = state.drag;
+      const target = proposeCrop(d.start, d.handle, p.x - d.x, p.y - d.y);
+      let cur = state.crop;
+      if (d.handle === 'move' || (d.handle.length === 2 && !aspectRatio())) {
+        // one axis at a time, so the crop slides along the photo's edge instead of sticking
+        cur = towards(cur, { ...cur, x0: target.x0, x1: target.x1 });
+        cur = towards(cur, { ...cur, y0: target.y0, y1: target.y1 });
+      } else {
+        cur = towards(cur, target);
+      }
+      state.crop = cur;
+      draw();
+      return;
+    }
+    if (state.cropMode) { canvas.style.cursor = CURSORS[hitCrop(p, e.pointerType)] || ''; return; }
+    if (!state.line) return;
+    state.line.x1 = p.x; state.line.y1 = p.y;
+    draw();
+  });
+  canvas.addEventListener('pointercancel', () => { state.drag = null; state.line = null; draw(); });
+  canvas.addEventListener('pointerup', () => {
+    if (state.drag) { state.drag = null; draw(); return; }
+    const L = state.line;
+    state.line = null;
+    if (!L) return;
+    const dx = L.x1 - L.x0, dy = L.y1 - L.y0;
+    if (Math.hypot(dx, dy) < 12) { draw(); return; }
+    let a = Math.atan2(dy, dx) * 180 / Math.PI;   // screen angle, clockwise positive
+    if (a > 90) a -= 180;
+    if (a <= -90) a += 180;                       // now in (-90, 90]
+    if (Math.abs(a) > 45) a -= Math.sign(a) * 90; // near-vertical line: make it upright
+    state.level = false;
+    syncControls();
+    setFine(state.fine - a);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (!$('editor').classList.contains('active')) return;
+    if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
+    if (e.target.tagName === 'SELECT') return;
+    const step = e.shiftKey ? 1 : 0.1;
+    switch (e.key) {
+      case 'ArrowLeft': setFine(state.fine - step); break;
+      case 'ArrowRight': setFine(state.fine + step); break;
+      case '[': $('rotL').click(); break;
+      case ']': $('rotR').click(); break;
+      case 'g': case 'G': $('gridBtn').click(); break;
+      case 'e': case 'E': $('edgesBtn').click(); break;
+      case 'l': case 'L': $('levelBtn').click(); break;
+      case 'c': case 'C': $('cropBtn').click(); break;
+      case 'r': case 'R': $('resetBtn').click(); break;
+      case 'Escape':
+        if (state.level) $('levelBtn').click();
+        else if (state.cropMode) $('cropDone').click();
+        break;
+      default: return;
+    }
+    e.preventDefault();
+  });
+
+  // ----------------------------------------------------------------- save
+  $('saveBtn').onclick = async () => {
+    const angle = round1(totalAngle());
+    const crop = state.crop;
+    if (Math.abs(angle) < 0.05 && !crop) { alert('Nothing to save yet: rotate or crop the photo first.'); return; }
+    $('busy').classList.add('show');
+    try {
+      const r = await api('/api/straighten', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assetId: state.assetId, angle, crop: crop || undefined }),
+      });
+      const res = await r.json();
+      const what = [];
+      if (Math.abs(angle) >= 0.05) what.push(`${angle > 0 ? '+' : ''}${angle}°`);
+      if (crop) what.push('custom crop');
+      $('doneText').textContent =
+        `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')}). ` +
+        'It is in the same albums, and the original is stacked under it.';
+      $('doneWarnings').innerHTML = '';
+      for (const w of res.warnings || []) {
+        const p = document.createElement('p'); p.className = 'warn'; p.textContent = '⚠ ' + w;
+        $('doneWarnings').appendChild(p);
+      }
+      $('openNew').href = res.url;
+      show('done');
+    } catch (e) {
+      if (e.status === 401) showSetup('Your API key was rejected. Please paste a new one.');
+      else alert('Could not save: ' + e.message);
+    } finally {
+      $('busy').classList.remove('show');
+    }
+  };
+  $('again').onclick = () => show('editor');
+
+  // ----------------------------------------------------------------- start
+  function route() {
+    const id = parseAssetId(new URLSearchParams(location.search).get('asset'));
+    if (!state.key) return showSetup();
+    if (id) return openAsset(id);
+    $('backLink').hidden = true;
+    show('pick');
+  }
+  (async () => {
+    buildBookmarklet();
+    try {
+      const cfg = await (await fetch('/api/config')).json();
+      state.immichUrl = cfg.immichUrl;
+      if (cfg.hotkey) { $('hotkeyName').textContent = cfg.hotkey; $('hotkeyNote').hidden = false; }
+    } catch (_) {}
+    $('keysLink').href = state.immichUrl + '/user-settings?isOpen=api-keys';
+    syncControls();
+    route();
+  })();
+})();
+</script>
+</body>
+</html>

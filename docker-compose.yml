@@ -1,0 +1,24 @@
+services:
+  immich-straighten:
+    build: .
+    image: immich-straighten:latest
+    container_name: immich-straighten
+    restart: unless-stopped
+    environment:
+      IMMICH_URL: http://immich_server:2283
+      IMMICH_PUBLIC_URL: https://immich.${DOMAIN}
+      STRAIGHTEN_PUBLIC_URL: https://immich-straighten.${DOMAIN}
+      HOTKEY: Shift+E
+      JPEG_QUALITY: "95"
+    networks:
+      - public
+    labels:
+      - traefik.enable=true
+      - traefik.http.services.immich-straighten.loadbalancer.server.port=8080
+
+      - traefik.http.routers.immich-straighten.rule=Host(`immich-straighten.${DOMAIN}`)
+      - traefik.http.routers.immich-straighten.service=immich-straighten
+
+      - traefik.http.routers.immich-straighten-hotkey.rule=Host(`immich.${DOMAIN}`) && PathPrefix(`/_straighten/`)
+      - traefik.http.routers.immich-straighten-hotkey.priority=1000
+      - traefik.http.routers.immich-straighten-hotkey.service=immich-straighten

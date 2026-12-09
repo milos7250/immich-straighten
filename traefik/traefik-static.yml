@@ -1,0 +1,16 @@
+# Add the rewrite-body plugin to Traefik's STATIC configuration, next to the fail2ban
+# plugin you already have, then restart Traefik. Plugins only load at startup.
+
+# --- traefik.yml ---
+experimental:
+  plugins:
+    rewritebody:
+      moduleName: github.com/traefik/plugin-rewritebody
+      version: v0.3.1
+
+# --- or, if you configure Traefik with command-line flags in its compose file ---
+#   - --experimental.plugins.rewritebody.modulename=github.com/traefik/plugin-rewritebody
+#   - --experimental.plugins.rewritebody.version=v0.3.1
+#
+# The name "rewritebody" must match the middleware labels in immich-labels.yml
+# (traefik.http.middlewares.immich-inject.plugin.rewritebody...).

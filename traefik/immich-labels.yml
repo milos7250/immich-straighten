@@ -1,0 +1,35 @@
+# Add these labels to the immich-server service in your IMMICH stack (next to its existing
+# Traefik labels), then redeploy Immich. Values marked CHANGE ME need to match your setup.
+#
+# What they do: a second router that matches only Immich's HTML pages (not /api, not the
+# /_app static files, not media), and on those pages adds
+#   <script src="/_straighten/hotkey.js" defer></script>
+# before </head>. API calls, thumbnails, originals and videos keep using your existing
+# Immich router and are not touched.
+#
+# The middlewares live here, on Immich, on purpose: if the straighten container is stopped,
+# Immich keeps working and only the hotkey stops.
+
+services:
+  immich-server:
+    labels:
+      # --- page router (higher priority than your existing Immich router) ---
+      - traefik.http.routers.immich-pages.rule=Host(`immich.${DOMAIN}`) && !PathPrefix(`/api`) && !PathPrefix(`/_app`) && !PathPrefix(`/_straighten`)   # CHANGE ME: Immich's host
+      - traefik.http.routers.immich-pages.priority=500
+      - traefik.http.routers.immich-pages.entrypoints=websecure                 # CHANGE ME: same as your Immich router
+      - traefik.http.routers.immich-pages.tls.certresolver=letsencrypt          # CHANGE ME: same as your Immich router
+      - traefik.http.routers.immich-pages.service=immich                        # CHANGE ME: your existing Immich Traefik service name
+      # Order matters: compress runs last on the way back to the browser,
+      # the header removal runs last on the way to Immich.
+      - traefik.http.routers.immich-pages.middlewares=immich-compress,immich-inject,immich-plain
+
+      # --- ask Immich for uncompressed HTML, so the rewrite can find </head> ---
+      - traefik.http.middlewares.immich-plain.headers.customrequestheaders.Accept-Encoding=
+
+      # --- add the script tag ---
+      - traefik.http.middlewares.immich-inject.plugin.rewritebody.lastModified=true
+      - traefik.http.middlewares.immich-inject.plugin.rewritebody.rewrites[0].regex=</head>
+      - 'traefik.http.middlewares.immich-inject.plugin.rewritebody.rewrites[0].replacement=<script src="/_straighten/hotkey.js" defer></script></head>'
+
+      # --- compress again for the browser ---
+      - traefik.http.middlewares.immich-compress.compress=true
