@@ -1,107 +1,168 @@
 # immich-straighten
 
-Straighten Immich photos by any angle, with a live preview, the way Google Photos does it.
+A small web editor for [Immich](https://immich.app) photos. It can straighten a photo by any angle, crop it, and fix perspective so a document shot at an angle becomes a rectangle, all with a live preview.
 
-The original photo is left untouched. When you save, the service:
+The original photo is never changed. When you save, the service:
 
-1. straightens the **full-resolution** original and crops away the empty corners (same aspect ratio), or to your own crop if you adjusted it,
-2. uploads it as a **new photo** (`<name>-straightened.jpg`, EXIF date/camera/GPS kept),
+1. edits the **full-resolution** original: straightens it and crops away the empty corners (keeping the aspect ratio), or applies your own crop or perspective fix,
+2. uploads the result as a **new photo** (`<name>-straightened.jpg`), keeping the EXIF date, camera and GPS,
 3. puts it in the **same albums** and shared links, with the same favourite status, archive status and tags,
 4. copies the original's sidecar, so dates, locations and descriptions you changed in Immich come along,
 5. **stacks the original under the new photo**, which becomes the stack's main photo.
 
-Photos shared with you by someone else (partner sharing or a shared album) can be edited too. The copy is saved to **your own** library with the original's date, place and description, and added to the albums the original is in where you're allowed to add photos: your own albums, and shared albums where you're an editor. Their photo and tags are left alone, and nothing is stacked. Albums need the `album.read` and `albumAsset.create` key permissions; without them the copy is still saved, with a warning.
+You can also edit photos that someone else shared with you, through partner sharing or a shared album. The copy goes to **your own** library with the original's date, place and description. It's also added to the albums the original is in where you may add photos: your own albums, and shared albums where you're an editor. The other person's photo, albums and tags are left alone, and nothing is stacked.
 
 ## The editor
 
-- Slider from −45° to +45° in 0.1° steps, plus ±0.1° and ±1° buttons and a typed angle
-- **Level by line** (on when a photo opens): drag along something that should be level (a horizon) or upright (a wall), and the angle is set for you. It turns off after one line; press `L` to draw another
-- ⟲ / ⟳ 90° buttons for sideways photos
-- Grid overlay, and **Show cropped edges** to see what will be cut off (turn it off to see exactly the result)
-- **Crop**: drag the corners or edges to change the crop, or drag inside it to move it. Aspect ratio can be Free, Original, Square, 4:3, 3:2, 16:9 or 5:4, in portrait or landscape. The crop can't go past the photo's edges, and it shrinks to fit if you rotate further afterwards. It also works with no rotation, for a plain crop.
-- **Perspective** (keystone): for documents, signs, whiteboards and paintings shot at an angle. Drag the four corners onto the document's corners, or pull a side by the bar in its middle to move both its corners together (a magnifier helps you place them, and the arrow keys nudge the last one by 1 px, or 10 px with Shift). The document is stretched into a rectangle. Its true proportions are worked out from the perspective, or pick A4 or US Letter. **Show result** (`P`) previews it. This replaces the angle and crop, since the corners already set both, but the 90° buttons still work.
-- Keyboard: ← → (±0.1°), Shift+← → (±1°), `[` `]` (90°), `L` level, `C` crop, `K` perspective, `P` perspective result, `G` grid, `E` edges, `R` reset, Esc to leave level/crop mode
+- **Angle:** slider from −45° to +45° in 0.1° steps, ±0.1° and ±1° buttons, or type the angle.
+- **Level by line** (on when a photo opens): drag along something that should be level (a horizon) or upright (a wall), and the angle is set for you. It turns off after one line; press `L` to draw another.
+- **⟲ / ⟳ 90°** for sideways photos.
+- **Grid** overlay, and **Show cropped edges** to see what will be cut off. Turn the edges off to see exactly the result.
+- **Crop:** drag the corners or edges, or drag inside to move the crop. Aspect ratio can be Free, Original, Square, 4:3, 3:2, 16:9 or 5:4, portrait or landscape. The crop can't go past the photo's edges, and it shrinks to fit if you rotate further. It also works with no rotation, as a plain crop.
+- **Perspective** (keystone), for documents, signs, whiteboards and paintings shot at an angle:
+  - Drag the four corners onto the document's corners, or pull a side by the bar in its middle.
+  - A magnifier helps you place the corners. The arrow keys nudge the last corner by 1 px, or 10 px with Shift.
+  - The document's real proportions are worked out from the perspective, or pick A4 or US Letter.
+  - **Show result** (`P`) previews the stretched document.
+  - This replaces the angle and crop, since the corners already decide both. The 90° buttons still work.
+- **Keyboard:** the shortcuts for the current mode are listed under the controls.
 
-## Deploy
+## Requirements
 
-### 1. Edit `docker-compose.yml`
+- **Immich** running in Docker. Developed and tested with Immich **v3.4**; older versions may lack API features this uses.
+- **Docker with Compose**, on the same host as Immich, so this container can join Immich's Docker network and reach it directly.
+- **An HTTPS address for the editor**, from a reverse proxy such as Traefik, Caddy or nginx. Each request carries the user's Immich API key, so don't serve it over plain HTTP outside a trusted home network.
+- **About 1 GB of free RAM per save** of a 50-megapixel photo. The compose file limits the container to 3 GB.
+- **For RAW files:** Immich's *Generate full-size image* setting must be on (Administration → Settings → Image Settings), because this service edits Immich's full-size JPEG of a RAW photo.
+- **For the optional Immich hotkey:** Traefik with the `rewritebody` plugin. Everything else works with any reverse proxy.
 
-Change the lines marked `CHANGE ME`:
+## Install
+
+### 1. Get the code
+
+```sh
+git clone <this repository's URL> immich-straighten
+cd immich-straighten
+```
+
+### 2. Configure `docker-compose.yml`
+
+Change the values marked `CHANGE ME`:
 
 | Setting | What to put |
 |---|---|
-| `IMMICH_URL` | How this container reaches Immich, e.g. `http://immich_server:2283` (container name + port 2283, no `/api`) |
-| `IMMICH_PUBLIC_URL` | The address you open Immich at in your browser |
-| `immich` network `name` | The Docker network your Immich stack uses (`docker network ls`) |
-| Traefik labels and network | Your hostname, entrypoint, cert resolver and Traefik network |
+| `IMMICH_URL` | How this container reaches Immich: the Immich server's container name and port 2283, without `/api`. With Immich's standard compose file, that's `http://immich_server:2283`. |
+| `IMMICH_PUBLIC_URL` | The address you open Immich at in your browser, e.g. `https://photos.example.com`. It's used for the links back to Immich. |
+| `STRAIGHTEN_PUBLIC_URL` | The address this editor will have, e.g. `https://straighten.example.com`. Only the hotkey needs it. |
+| `immich` network `name` | The Docker network your Immich containers are on. With Immich's standard compose file in a folder named `immich`, that's `immich_default`. Check with `docker network ls`. |
+| Reverse proxy | **Traefik:** set the router's `Host(...)`, and, if your setup needs them, the entrypoint, certificate resolver and Traefik's network (the commented `proxy` lines). **Another proxy:** delete the labels and point the proxy at port `8080` of the `immich-straighten` container. |
 
-The page holds no secrets, and without a valid Immich API key it can't do anything. Your default Traefik middlewares (such as fail2ban) apply to it like any other site.
+Don't publish port 8080 to the internet. Without a reverse proxy, the commented `ports:` lines make the page available at `http://<host>:8080`, which is only suitable on a trusted network.
 
-### 2. Build and start
+### 3. Build and start
 
-Portainer's web editor can't build from a Dockerfile: a stack pasted into it has no folder holding the `Dockerfile` and `app/`. Instead, build the image on your own machine, stream it to the Docker host over SSH, and have Portainer use it by name.
+```sh
+docker compose up -d --build
+```
 
-1. **Build and copy the image.** In this folder on your machine (replace `docker-host` with the host's SSH name):
+**Portainer:** its web editor can't build from a `Dockerfile`. Use one of these instead:
 
-   ```sh
-   docker build -t immich-straighten:latest .
-   docker save immich-straighten:latest | ssh -C docker-host docker load
-   ```
+- **From the repository:** add the stack with *Build method → Repository*, pointing at this repository (or your fork with your changes to `docker-compose.yml`).
+- **From a prebuilt image:** build the image elsewhere and copy it to the Docker host, then use the compose file without the `build:` line:
 
-   No temporary file is written on either side. Your machine and the host must have the same CPU architecture (e.g. both x86_64). If they differ, add `--platform linux/arm64` (or whatever the host uses) to `docker build`. The SSH user on the host must be allowed to run `docker` without `sudo`.
+  ```sh
+  docker build -t immich-straighten:latest .
+  docker save immich-straighten:latest | ssh -C <docker-host> docker load
+  ```
 
-2. **Prepare the service.** In `docker-compose.yml`, replace the `build: .` line with `pull_policy: never`, so Portainer uses the image you loaded and doesn't try to download it from a registry. Don't give it a Watchtower label: there's nothing to pull.
+  - **Compose file:** replace `build: .` with `pull_policy: never`, so Portainer doesn't try to download the image.
+  - **Architecture:** if your machine and the host differ (e.g. x86_64 and ARM), add `--platform linux/arm64` (or the host's platform) to `docker build`.
+  - **Docker access:** the SSH user on the host must be able to run `docker` without `sudo`.
 
-3. **Add it to your Immich stack.** In Portainer, open *Stacks → (your Immich stack) → Editor*. Paste the `immich-straighten:` service block under `services:`, at the same indent as `immich-server:`. It joins that stack's `public` network, so it can reach `immich_server:2283` and Traefik can reach it. If Traefik reaches Immich through a named network, add the same `traefik.docker.network=<stack>_public` label that `immich-server` has. If you're also setting up the hotkey (step 5), add the `immich-server` labels in the same edit. Click **Update the stack**.
+### 4. Connect
 
-**To update later**, run the two commands from step 1 again. Then, in Portainer, recreate the `immich-straighten` container (*Containers → immich-straighten → Recreate*, leaving "Re-pull image" off) or update the stack. Afterwards, `docker image prune` on the host removes the old, now untagged, image.
+Open the editor's address. In Immich, go to **Account Settings → API Keys**, create a key with the permissions below, and paste it into the page.
 
-### 3. Connect
+| Permission | Used for |
+|---|---|
+| `user.read` | knowing whose photo it is |
+| `asset.read` | reading the photo's details |
+| `asset.view` | the preview |
+| `asset.download` | the full-resolution original |
+| `asset.upload` | uploading the edited copy |
+| `asset.update` | setting date, place and description on copies of shared and RAW photos |
+| `asset.copy` | copying albums, shared links, favourite and sidecar (your own photos) |
+| `stack.create` | stacking the original under the copy (your own photos) |
+| `tag.asset` | copying tags (your own photos) |
+| `album.read`, `albumAsset.create` | adding copies of shared photos to albums |
 
-Open the page (e.g. `https://straighten.example.com`). In Immich go to **Account Settings → API Keys**, create a key with these permissions and paste it into the page:
+If a permission is missing, the copy is still saved. The page then warns about whichever step failed.
 
-`user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.update`, `asset.copy`, `stack.create`, `tag.asset`, `album.read`, `albumAsset.create`
+The key is kept only in that browser (localStorage) and is sent with each request; the server never stores it. Each person uses their own key, so each person's edits go to their own library.
 
-The key is kept only in that browser (localStorage) and is sent to Immich with each request. Each person uses their own key, so each person's edits are saved to their own library.
+### 5. Open photos from Immich
 
-### 4. Bookmarklet
+- **Bookmarklet:** on the page's **Settings** screen, drag the **Straighten** button to your bookmarks bar. While viewing a photo in Immich, click it to open that photo in the editor in a new tab.
+- **On a phone:** open the editor and paste the photo's Immich link (from the address bar) or its ID.
 
-On the page's **Settings** screen, drag the **Straighten** button to your bookmarks bar. While viewing a photo in Immich, click it to open that photo in the editor in a new tab.
+### 6. Optional: a hotkey inside Immich
 
-On a phone, open the page and paste the photo's Immich link (from the browser's address bar) or its ID instead.
+This lets you press **Shift+E** while viewing a photo in Immich's web app to open it in the editor. It needs Traefik in front of Immich. Traefik adds a small script to Immich's pages, served from Immich's own address (`/_straighten/hotkey.js`), so Immich's Content-Security-Policy allows it without changes.
 
-### 5. Optional: a hotkey inside Immich
+> **Security:** the script runs inside your Immich pages. Whoever controls this container (or the image you run) could then act as any user who opens Immich. Only enable the hotkey for an image you built yourself from code you trust.
 
-Press **Shift+E** while viewing a photo in Immich's web app to open it in the editor. Traefik adds a small script to Immich's pages, and the script is served from Immich's own address (`/_straighten/hotkey.js`), so Immich's Content-Security-Policy allows it without any changes.
+1. **Traefik static configuration:** add the `rewritebody` plugin (see [`traefik/traefik-static.yml`](traefik/traefik-static.yml)) and restart Traefik.
+2. **This stack:**
+   - In `docker-compose.yml`, set `STRAIGHTEN_PUBLIC_URL` and the `immich-straighten-hotkey` router's host to Immich's host.
+   - `HOTKEY` changes the key, e.g. `Alt+S` or `Ctrl+Shift+X`.
+3. **Your Immich stack:** add the labels from [`traefik/immich-labels.yml`](traefik/immich-labels.yml) to the `immich-server` service, adjust the lines marked `CHANGE ME`, and redeploy.
 
-1. **Traefik static config:** add the `rewritebody` plugin (see `traefik/traefik-static.yml`) and restart Traefik.
-2. **This stack:** set `STRAIGHTEN_PUBLIC_URL` and the `straighten-hotkey` router's host to your Immich address in `docker-compose.yml`. `HOTKEY` changes the key, e.g. `Alt+S` or `Ctrl+Shift+X`.
-3. **Your Immich stack:** add the labels from `traefik/immich-labels.yml` to the `immich-server` service and redeploy.
+How it works:
 
-How it's set up:
-
-- **Only HTML pages are touched.** A second Immich router matches only Immich's HTML pages, not `/api`, `/_app` or media. API calls, thumbnails, originals and videos keep using your existing router unchanged, so there's no slowdown there.
+- **Only HTML pages are touched.** A second Immich router matches only Immich's HTML pages, not `/api`, `/_app` or media. API calls, thumbnails, originals and videos keep using your existing router, so there's no slowdown there.
 - **Compression moves to Traefik for those pages.** Traefik asks Immich for uncompressed HTML so it can add the script tag, then compresses the page itself on the way to the browser.
 - **The middlewares are defined on Immich's container, not this one.** If this container is stopped, Immich carries on and only the hotkey does nothing.
 - **The hotkey is ignored** while you type in a text box and on pages that aren't a photo. Letter keys are matched by their position on the keyboard, so Alt/Option combinations work on a Mac too.
 
 To remove it, delete the labels from Immich's stack and redeploy.
 
+## Updating
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+With a prebuilt image, build and copy it again as in step 3, then recreate the container. `docker image prune` on the host removes the old, now untagged, image.
+
+## Security
+
+- **Stores nothing:** the server keeps no data and no keys. Every Immich call uses the user's own API key, so Immich enforces what each person may see and change.
+- **Page lockdown:** a Content-Security-Policy lets only the page's own script run, and the page can't be embedded in other sites. Names and messages from Immich are always shown as text.
+- **Container limits:** the container runs as an unprivileged user, with a read-only filesystem, no Linux capabilities, a process limit and a memory limit. This matters because it decodes photos that other people may have uploaded.
+- **Hotkey:** the optional hotkey trusts this container with your Immich pages; see its warning above.
+
 ## Limitations
 
-- The result is a new file, not an Immich non-destructive edit, and it's always JPEG (PNG stays PNG). Immich detects faces again on the new photo, so named people are usually recognised automatically, but check unusual ones.
-- Photos that already have Immich edits (crop, 90° turns, mirror) are straightened from the edited version, so what you see is what you get.
-- Live/motion photos become still photos. The original with its motion part stays in the stack.
-- RAW files are straightened from Immich's full-size JPEG rendition. That only works if Immich is set to generate full-size previews (an image setting in the admin panel).
-- Videos aren't supported. Photos a partner shares with you can be previewed but not saved, because only the owner can stack them.
+- **Output format:** the result is a new file, not an Immich non-destructive edit, and it's always JPEG (PNG stays PNG).
+- **Faces:** Immich detects faces again on the new photo, so named people are usually recognised automatically, but check unusual ones.
+- **Already-edited photos:** photos with Immich edits (crop, 90° turns, mirror) are edited from the edited version, so what you see is what you get.
+- **Live/motion photos** become still photos. For your own photos, the original with its motion part stays in the stack.
+- **RAW files** are edited from Immich's full-size JPEG rendition (see Requirements).
+- **Videos** aren't supported.
+- **Shared albums with downloads turned off:** the full-resolution original can't be fetched, so saving fails. The preview still works.
 
 ## Settings
 
+Environment variables for the container:
+
 | Variable | Default | |
 |---|---|---|
-| `IMMICH_URL` | `http://immich-server:2283` | Immich address as seen from the container |
-| `IMMICH_PUBLIC_URL` | same as `IMMICH_URL` | Immich address as seen from your browser |
+| `IMMICH_URL` | `http://immich-server:2283` | Immich's address as seen from the container |
+| `IMMICH_PUBLIC_URL` | same as `IMMICH_URL` | Immich's address as seen from your browser |
+| `STRAIGHTEN_PUBLIC_URL` | (none) | This editor's address in the browser; the hotkey needs it |
+| `HOTKEY` | `Shift+E` | Key that opens the current Immich photo in the editor |
 | `JPEG_QUALITY` | `95` | Quality of the saved JPEG |
 | `FILENAME_SUFFIX` | `-straightened` | Added to the original file name |
-| `STRAIGHTEN_PUBLIC_URL` | (none) | This app's address in the browser; the hotkey needs it |
-| `HOTKEY` | `Shift+E` | Key that opens the current Immich photo in the editor |
+| `MAX_IMAGE_PIXELS` | `400000000` | Largest photo (in pixels) the service will open |
+| `LOG_LEVEL` | `INFO` | Python log level |

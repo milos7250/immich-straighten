@@ -1,3 +1,4 @@
+# immich-straighten. Change the values marked CHANGE ME; the README explains each one.
 services:
   immich-straighten:
     build: .
@@ -18,20 +19,40 @@ services:
     # Raise this if saving very large photos fails with the container being restarted.
     mem_limit: 3g
     environment:
-      IMMICH_URL: http://immich_server:2283
-      IMMICH_PUBLIC_URL: https://immich.${DOMAIN}
-      STRAIGHTEN_PUBLIC_URL: https://immich-straighten.${DOMAIN}
-      HOTKEY: Shift+E
-      JPEG_QUALITY: "95"
+      IMMICH_URL: http://immich_server:2283                   # CHANGE ME: Immich, as reached from this container
+      IMMICH_PUBLIC_URL: https://photos.example.com           # CHANGE ME: Immich, as opened in your browser
+      STRAIGHTEN_PUBLIC_URL: https://straighten.example.com   # CHANGE ME: this app in your browser (used by the hotkey)
+      # HOTKEY: Shift+E
+      # JPEG_QUALITY: "95"
     networks:
-      - public
+      - immich
+      # - proxy            # uncomment if your reverse proxy is on its own network (see below)
+
+    # --- Without a reverse proxy (trusted home network only, plain HTTP): ---
+    # ports:
+    #   - "8080:8080"
+
+    # --- With Traefik: (other reverse proxies: point them at this container's port 8080) ---
     labels:
       - traefik.enable=true
       - traefik.http.services.immich-straighten.loadbalancer.server.port=8080
-
-      - traefik.http.routers.immich-straighten.rule=Host(`immich-straighten.${DOMAIN}`)
+      - traefik.http.routers.immich-straighten.rule=Host(`straighten.example.com`)     # CHANGE ME
       - traefik.http.routers.immich-straighten.service=immich-straighten
+      # - traefik.http.routers.immich-straighten.entrypoints=websecure                 # CHANGE ME if needed
+      # - traefik.http.routers.immich-straighten.tls.certresolver=letsencrypt          # CHANGE ME if needed
+      # - traefik.docker.network=proxy                                                 # if you use the proxy network
 
-      - traefik.http.routers.immich-straighten-hotkey.rule=Host(`immich.${DOMAIN}`) && PathPrefix(`/_straighten/`)
+      # Only for the optional hotkey (README, "Optional: a hotkey inside Immich"):
+      - traefik.http.routers.immich-straighten-hotkey.rule=Host(`photos.example.com`) && PathPrefix(`/_straighten/`)   # CHANGE ME: Immich's host
       - traefik.http.routers.immich-straighten-hotkey.priority=1000
       - traefik.http.routers.immich-straighten-hotkey.service=immich-straighten
+      # - traefik.http.routers.immich-straighten-hotkey.entrypoints=websecure          # same as above
+      # - traefik.http.routers.immich-straighten-hotkey.tls.certresolver=letsencrypt   # same as above
+
+networks:
+  immich:
+    name: immich_default   # CHANGE ME: the Docker network your Immich containers are on (docker network ls)
+    external: true
+  # proxy:
+  #   name: proxy          # CHANGE ME: your reverse proxy's network
+  #   external: true

@@ -14,7 +14,7 @@ services:
   immich-server:
     labels:
       # --- page router (higher priority than your existing Immich router) ---
-      - traefik.http.routers.immich-pages.rule=Host(`immich.${DOMAIN}`) && !PathPrefix(`/api`) && !PathPrefix(`/_app`) && !PathPrefix(`/_straighten`)   # CHANGE ME: Immich's host
+      - traefik.http.routers.immich-pages.rule=Host(`photos.example.com`) && !PathPrefix(`/api`) && !PathPrefix(`/_app`) && !PathPrefix(`/_straighten`)   # CHANGE ME: Immich's host
       - traefik.http.routers.immich-pages.priority=500
       - traefik.http.routers.immich-pages.entrypoints=websecure                 # CHANGE ME: same as your Immich router
       - traefik.http.routers.immich-pages.tls.certresolver=letsencrypt          # CHANGE ME: same as your Immich router

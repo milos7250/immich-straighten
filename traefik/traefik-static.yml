@@ -1,5 +1,5 @@
-# Add the rewrite-body plugin to Traefik's STATIC configuration, next to the fail2ban
-# plugin you already have, then restart Traefik. Plugins only load at startup.
+# Add the rewrite-body plugin to Traefik's STATIC configuration (next to any other plugins
+# you use), then restart Traefik. Plugins only load at startup.
 
 # --- traefik.yml ---
 experimental:
