@@ -122,6 +122,7 @@
         <li><code>user.read</code></li><li><code>asset.read</code></li><li><code>asset.view</code></li>
         <li><code>asset.download</code></li><li><code>asset.upload</code></li><li><code>asset.update</code></li>
         <li><code>asset.copy</code></li><li><code>stack.create</code></li><li><code>tag.asset</code></li>
+        <li><code>album.read</code></li><li><code>albumAsset.create</code></li>
       </ul>
       <div class="row">
         <input type="password" id="keyInput" placeholder="Immich API key" autocomplete="off">
@@ -587,14 +588,14 @@
       state.img = img;
       $('loading').style.display = 'none';
       $('canvas').style.visibility = 'visible';
+      $('saveBtn').disabled = false;
       if (!info.mine) {
-        $('loading').style.display = 'block';
-        $('loading').textContent = '';
-        $('saveBtn').disabled = true;
-        $('saveBtn').title = "This photo belongs to someone else, so it can't be saved from your account";
-        $('fileName').textContent += '  (shared with you: preview only)';
+        $('saveBtn').textContent = 'Save copy to my library';
+        $('saveBtn').title = "This photo belongs to someone else. The edited copy goes to your own library; " +
+          "theirs is left as it is, and nothing is stacked or added to their albums.";
+        $('fileName').textContent += '  (shared with you)';
       } else {
-        $('saveBtn').disabled = false;
+        $('saveBtn').textContent = 'Save as new photo';
         $('saveBtn').title = '';
       }
       draw();
@@ -1095,7 +1096,13 @@
       if (ks) what.push('perspective corrected');
       $('doneText').textContent =
         `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')}). ` +
-        'It is in the same albums, and the original is stacked under it.';
+        (res.mine
+          ? 'It is in the same albums, and the original is stacked under it.'
+          : 'It is in your own library, with the original\'s date, place and description' +
+            (res.albumsAdded && res.albumsAdded.length
+              ? ', and was added to ' + res.albumsAdded.map(n => '“' + n + '”').join(', ') + '. '
+              : '. ') +
+            'The original belongs to someone else, so it was left as it is and nothing was stacked.');
       $('doneWarnings').innerHTML = '';
       for (const w of res.warnings || []) {
         const p = document.createElement('p'); p.className = 'warn'; p.textContent = '⚠ ' + w;

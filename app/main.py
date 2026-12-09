@@ -10,6 +10,9 @@ The browser sends the user's own Immich API key with every request
   4. copies albums, shared links, favourite and sidecar from the original,
   5. copies tags,
   6. stacks the original under the new photo.
+Someone else's photo (partner sharing, shared albums) can be edited too: the copy goes to the
+user's own library with its date, place and description, and is added to the albums containing
+the original that the user may add to (own albums, shared albums as editor). Steps 4-6 are skipped.
 """
 
 from __future__ import annotations
@@ -477,8 +480,10 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     info = (await immich("GET", f"/assets/{asset_id}", key)).json()
     if info.get("type") != "IMAGE":
         raise HTTPException(400, "Only photos can be straightened, not videos")
-    if info.get("ownerId") != user["id"]:
-        raise HTTPException(403, "This photo belongs to someone else. You can only straighten your own photos.")
+    # Someone else's photo (partner sharing, shared album): the edited copy goes to your own
+    # library as an independent photo. Their albums, tags, favourite and stack aren't yours to
+    # change, so only the photo and its date, place and description are copied.
+    mine = info.get("ownerId") == user["id"]
 
     # Full-resolution pixels. If the photo already has Immich edits (crop, 90° turns, mirror),
     # start from the edited version so the result matches the preview.
@@ -513,16 +518,16 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
             "fileCreatedAt": info["fileCreatedAt"],
             "fileModifiedAt": info["fileModifiedAt"],
             "filename": filename,
-            "isFavorite": str(bool(info.get("isFavorite"))).lower(),
-            "visibility": info.get("visibility", "timeline"),
+            "isFavorite": str(bool(mine and info.get("isFavorite"))).lower(),
+            "visibility": info.get("visibility", "timeline") if mine else "timeline",
         },
     )
     result = upload.json()
     new_id = result["id"]
     if result.get("status") == "duplicate":
         raise HTTPException(409, f"Immich says this exact file already exists ({new_id})")
-    log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s, keystone %s)", asset_id, new_id, size[0], size[1],
-             req.angle, "custom" if crop else "auto", "yes" if keystone else "no")
+    log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s, keystone %s%s)", asset_id, new_id, size[0], size[1],
+             req.angle, "custom" if crop else "auto", "yes" if keystone else "no", "" if mine else ", not owner")
 
     # Everything below is best effort: the new photo exists now, so report problems instead of failing.
     warnings: list[str] = []
@@ -534,33 +539,68 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
             log.warning("%s failed: %s", label, e.detail)
             warnings.append(f"{label}: {e.detail}")
 
-    await step("Copying albums, shared links, favourite and sidecar", immich(
-        "PUT", "/assets/copy", key,
-        json={"sourceId": asset_id, "targetId": new_id, "albums": True, "sharedLinks": True,
-              "favorite": True, "sidecar": True, "stack": False},
-    ))
+    if mine:
+        await step("Copying albums, shared links, favourite and sidecar", immich(
+            "PUT", "/assets/copy", key,
+            json={"sourceId": asset_id, "targetId": new_id, "albums": True, "sharedLinks": True,
+                  "favorite": True, "sidecar": True, "stack": False},
+        ))
 
-    tag_ids = [t["id"] for t in info.get("tags") or []]
-    if tag_ids:
-        await step("Copying tags", immich("PUT", "/tags/assets", key,
-                                          json={"tagIds": tag_ids, "assetIds": [new_id]}))
+        tag_ids = [t["id"] for t in info.get("tags") or []]
+        if tag_ids:
+            await step("Copying tags", immich("PUT", "/tags/assets", key,
+                                              json={"tagIds": tag_ids, "assetIds": [new_id]}))
 
-    if used_fallback:
-        # The full-size rendition has no EXIF, so set date and location explicitly.
+    albums_added: list[str] = []
+    if not mine:
+        # Add the copy to the albums you can see the original in and are allowed to add to
+        # (your own albums, and shared albums where you're an editor).
+        try:
+            albums = (await immich("GET", "/albums", key, params={"assetId": asset_id})).json()
+        except HTTPException as e:
+            log.warning("Listing albums failed: %s", e.detail)
+            warnings.append(f"Adding to albums: couldn't list albums ({e.detail}). "
+                            "The API key needs album.read and albumAsset.create for this.")
+            albums = []
+        for album in albums:
+            editor = album.get("ownerId") == user["id"] or any(
+                (au.get("user") or {}).get("id") == user["id"] and au.get("role") == "editor"
+                for au in album.get("albumUsers") or [])
+            if not editor:
+                continue
+            name = album.get("albumName") or album["id"]
+            try:
+                res = (await immich("PUT", f"/albums/{album['id']}/assets", key, json={"ids": [new_id]})).json()
+                failed = [r for r in res if not r.get("success") and r.get("error") != "duplicate"]
+                if failed:
+                    warnings.append(f"Adding to album “{name}”: {failed[0].get('error', 'failed')}")
+                else:
+                    albums_added.append(name)
+            except HTTPException as e:
+                log.warning("Adding to album %s failed: %s", album["id"], e.detail)
+                warnings.append(f"Adding to album “{name}”: {e.detail}")
+
+    if used_fallback or not mine:
+        # The full-size rendition has no EXIF, and someone else's sidecar can't be copied,
+        # so set date, location and description explicitly (they may have been changed in Immich).
         exif = info.get("exifInfo") or {}
         update = {k: v for k, v in {
             "dateTimeOriginal": exif.get("dateTimeOriginal"),
             "latitude": exif.get("latitude"),
             "longitude": exif.get("longitude"),
+            "description": None if mine else (exif.get("description") or None),
         }.items() if v is not None}
         if update:
-            await step("Copying date and location", immich("PUT", f"/assets/{new_id}", key, json=update))
+            await step("Copying date, location and description", immich("PUT", f"/assets/{new_id}", key, json=update))
 
-    await step("Stacking the original under the new photo", immich(
-        "POST", "/stacks", key, json={"assetIds": [new_id, asset_id]},
-    ))
+    if mine:
+        await step("Stacking the original under the new photo", immich(
+            "POST", "/stacks", key, json={"assetIds": [new_id, asset_id]},
+        ))
 
     return {
+        "mine": mine,
+        "albumsAdded": albums_added,
         "newId": new_id,
         "url": f"{IMMICH_PUBLIC_URL}/photos/{new_id}",
         "width": size[0],

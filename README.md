@@ -10,6 +10,8 @@ The original photo is left untouched. When you save, the service:
 4. copies the original's sidecar, so dates, locations and descriptions you changed in Immich come along,
 5. **stacks the original under the new photo**, which becomes the stack's main photo.
 
+Photos shared with you by someone else (partner sharing or a shared album) can be edited too. The copy is saved to **your own** library with the original's date, place and description, and added to the albums the original is in where you're allowed to add photos: your own albums, and shared albums where you're an editor. Their photo and tags are left alone, and nothing is stacked. Albums need the `album.read` and `albumAsset.create` key permissions; without them the copy is still saved, with a warning.
+
 ## The editor
 
 - Slider from −45° to +45° in 0.1° steps, plus ±0.1° and ±1° buttons and a typed angle
@@ -58,9 +60,9 @@ Portainer's web editor can't build from a Dockerfile: a stack pasted into it has
 
 Open the page (e.g. `https://straighten.example.com`). In Immich go to **Account Settings → API Keys**, create a key with these permissions and paste it into the page:
 
-`user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.update`, `asset.copy`, `stack.create`, `tag.asset`
+`user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.upload`, `asset.update`, `asset.copy`, `stack.create`, `tag.asset`, `album.read`, `albumAsset.create`
 
-The key is kept only in that browser (localStorage) and is sent to Immich with each request. Each person uses their own key, so each person can straighten their own photos.
+The key is kept only in that browser (localStorage) and is sent to Immich with each request. Each person uses their own key, so each person's edits are saved to their own library.
 
 ### 4. Bookmarklet
 
