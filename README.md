@@ -2,6 +2,10 @@
 
 A small web editor for [Immich](https://immich.app) photos. It can straighten a photo by any angle, crop it, and fix perspective so a document shot at an angle becomes a rectangle, all with a live preview.
 
+![The editor straightening a crooked seascape: the photo is turned by 4°, and a grid and the crop outline show what will be kept](docs/screenshot.jpg)
+
+<sub>Sample photo: “Sea horizon in Corona Del Mar” by Austin Neill, [CC0](https://commons.wikimedia.org/wiki/File:Sea_horizon_in_Corona_Del_Mar_(Unsplash).jpg), tilted for the demo.</sub>
+
 The original photo is never changed. When you save, the service:
 
 1. edits the **full-resolution** original: straightens it and crops away the empty corners (keeping the aspect ratio), or applies your own crop or perspective fix,
