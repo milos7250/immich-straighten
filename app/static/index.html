@@ -68,6 +68,7 @@
   #canvas.level { cursor: crosshair; }
   #loading { position: absolute; color: var(--muted); }
   .hint { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: #000a; padding: 5px 12px; border-radius: 20px; font-size: 13px; pointer-events: none; display: none; }
+  #originalBadge { position: absolute; top: 10px; left: 10px; background: #000a; padding: 5px 12px; border-radius: 20px; font-size: 13px; pointer-events: none; }
   .controls { background: var(--panel); border-top: 1px solid var(--line); padding: 12px 16px 14px; }
   .dial { display: flex; align-items: center; gap: 10px; max-width: 900px; margin: 0 auto; }
   .slider-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -163,6 +164,7 @@
       <div class="hint" id="levelHint">Drag along a line that should be level or upright</div>
       <div class="hint" id="ksHint">Drag the corners onto the document's corners, or pull an edge to move a whole side. Arrow keys nudge the last corner.</div>
       <div class="hint" id="cropHint">Drag a corner or edge to crop, or drag inside to move</div>
+      <div id="originalBadge" hidden>Original</div>
     </div>
     <div class="controls">
       <div class="dial">
@@ -254,6 +256,7 @@
     edges: true,
     level: false,
     dragging: false,
+    original: false,   // true while the "show original" key is held
     line: null,   // {x0,y0,x1,y1} in CSS px while drawing
     // Custom crop, or null for the automatic one (largest same-aspect crop). Edges are offsets
     // from the centre in fractions of the frame (after quarter turns): {x0,y0,x1,y1}.
@@ -622,7 +625,7 @@
     const pad = 32;
     const availW = Math.max(50, stage.clientWidth - pad), availH = Math.max(50, stage.clientHeight - pad);
     const iw = img.naturalWidth, ih = img.naturalHeight;
-    const odd = state.quarter % 2 === 1;
+    const odd = !state.original && state.quarter % 2 === 1;
     const fw = odd ? ih : iw, fh = odd ? iw : ih;           // frame after quarter turns
     const k = Math.min(availW / fw, availH / fh);
     const W = Math.round(fw * k), H = Math.round(fh * k);
@@ -634,6 +637,12 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#0a0b0e';
     ctx.fillRect(0, 0, W, H);
+    if (state.original) {
+      // the photo as it is in Immich, with no edits; `layout` is left alone so a drag in progress keeps working
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, W, H);
+      return;
+    }
     if (state.keystone) { drawKeystone(W, H, k); return; }
 
     // the crop in canvas px, with the whole frame shown
@@ -877,6 +886,7 @@
               [['K'], 'perspective'], [['G'], 'grid'], [['E'], 'cropped edges'], [['R'], 'reset']];
       if (state.level || state.cropMode) list.push([['Esc'], state.level ? 'stop levelling' : 'finish crop']);
     }
+    list.push([['O'], 'hold to see original']);
     const box = $('keys');
     box.replaceChildren(...list.map(([keys, label]) => {
       const item = document.createElement('span');
@@ -1017,6 +1027,7 @@
   }
 
   canvas.addEventListener('pointerdown', (e) => {
+    if (state.original) return;   // nothing to edit while the original is shown
     if (state.keystone) {
       const p = pos(e), i = hitCorner(p, e.pointerType);
       if (i === null) {
@@ -1108,10 +1119,27 @@
     setFine(state.fine - a);
   });
 
+  // Hold O (or \, as in Lightroom) to compare with the original; releasing it brings the edit back.
+  const isOriginalKey = (e) => e.key === 'o' || e.key === 'O' || e.key === '\\';
+  function setOriginal(on) {
+    if (state.original === on) return;
+    state.original = on;
+    $('originalBadge').hidden = !on;
+    draw();
+  }
+  document.addEventListener('keyup', (e) => { if (isOriginalKey(e)) setOriginal(false); });
+  window.addEventListener('blur', () => setOriginal(false));   // the keyup is lost if focus leaves while held
+
   document.addEventListener('keydown', (e) => {
     if (!$('editor').classList.contains('active')) return;
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
     if (e.target.tagName === 'SELECT') return;
+    if (isOriginalKey(e)) {
+      if (state.img) setOriginal(true);
+      e.preventDefault();
+      return;
+    }
+    if (state.original) return;   // don't edit what you can't see
     const step = e.shiftKey ? 1 : 0.1;
     if (state.keystone && state.ksActive !== null && !state.ksPreview && e.key.startsWith('Arrow') && layout) {
       const q = state.keystone.points[state.ksActive], n = e.shiftKey ? 10 : 1;   // CSS px

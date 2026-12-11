@@ -32,6 +32,7 @@ You can also edit photos that someone else shared with you, through partner shar
   - The document's real proportions are worked out from the perspective, or pick A4 or US Letter.
   - **Show result** (`P`) previews the stretched document.
   - This replaces the angle and crop, since the corners already decide both. The 90° buttons still work.
+- **Compare with the original:** hold `O` (or `\`) to see the photo as it is in Immich, with no rotation, crop or perspective. Let go to get your edit back.
 - **Keyboard:** the shortcuts for the current mode are listed under the controls.
 
 ## Requirements
