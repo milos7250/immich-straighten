@@ -66,12 +66,18 @@ def probe(path: Path) -> MediaInfo:
         raise VideoError("No video stream found")
 
     rotation = _rotation(video)
-    width, height = int(video["width"]), int(video["height"])
+    try:
+        width, height = int(video["width"]), int(video["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise VideoError("Video has no usable dimensions") from exc
     if rotation in (90, 270):
         width, height = height, width
 
     fps = _parse_rate(video.get("avg_frame_rate")) or _parse_rate(video.get("r_frame_rate"))
-    duration = float(data.get("format", {}).get("duration") or video.get("duration") or 0)
+    try:
+        duration = float(data.get("format", {}).get("duration") or video.get("duration"))
+    except (TypeError, ValueError) as exc:
+        raise VideoError("Video has no usable duration") from exc
     transfer = video.get("color_transfer")
 
     return MediaInfo(

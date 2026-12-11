@@ -1,5 +1,9 @@
+import json
+import subprocess
+
 import pytest
 
+from app import video
 from app.video import VideoError, probe
 
 
@@ -28,3 +32,15 @@ def test_probe_not_a_video(tmp_path):
     p.write_bytes(b"nope")
     with pytest.raises(VideoError):
         probe(p)
+
+
+@pytest.mark.parametrize("fmt", [{}, {"duration": "N/A"}])
+def test_probe_unusable_duration_is_video_error(monkeypatch, tmp_path, fmt):
+    payload = {"streams": [{"codec_type": "video", "width": 640, "height": 360}], "format": fmt}
+    monkeypatch.setattr(
+        video.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(payload), ""),
+    )
+    with pytest.raises(VideoError):
+        probe(tmp_path / "x.mp4")
