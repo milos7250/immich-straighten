@@ -1770,7 +1770,9 @@
         body: JSON.stringify(videoEdit()),
       });
       job.id = (await r.json()).jobId;
-      let misses = 0;
+      // A save always runs to the end on the server, so keep asking through network trouble and
+      // proxy errors for minutes rather than reporting a save as failed that may still succeed.
+      let misses = 0, lastAnswer = Date.now();
       for (;;) {
         if (job.stop) {
           if (!job.deleted) deleteJob(job.id);
@@ -1779,17 +1781,27 @@
         let j = null;
         try {
           j = await (await api('/api/video/job/' + encodeURIComponent(job.id), { headers })).json();
-          misses = 0;
         } catch (e) {
-          if (e.status || ++misses > 5) throw e;   // no answer at all: try again a few times
+          const transient = !e.status || e.status >= 500;   // no answer, or a proxy / server error
+          misses++;
+          if (kind === 'save') {
+            if (e.status === 401) throw e;
+            if (!transient || Date.now() - lastAnswer > SAVE_PATIENCE) throw unsureSave();
+          } else if (!transient || misses > 5) {
+            deleteJob(job.id);   // best effort, so it doesn't wait for the server's 120 s timeout
+            throw e;
+          }
         }
+        if (j) { misses = 0; lastAnswer = Date.now(); }
         if (j && !job.stop) {
           showJobProgress(j);
           if (j.state === 'done') return j;
           if (j.state === 'failed') throw new Error(j.error || 'The video could not be processed');
           if (j.state === 'cancelled') throw new Error('The server stopped this job');
         }
-        if (!job.stop) await new Promise((resolve) => { job.wake = resolve; setTimeout(resolve, 1000); });
+        // every second; after failed polls, back off up to 10 s
+        const wait = Math.min(10000, 1000 * 2 ** Math.min(misses, 4));
+        if (!job.stop) await new Promise((resolve) => { job.wake = resolve; setTimeout(resolve, wait); });
       }
     } finally {
       if (activeJob === job) activeJob = null;
@@ -1798,9 +1810,18 @@
       if (focused && focused.isConnected && !focused.disabled && focused.focus) focused.focus();
     }
   }
+  const SAVE_PATIENCE = 5 * 60 * 1000;   // ms without an answer before giving up on a save
+  // Lost track of a started save (job gone, or no answer for minutes): it may still finish.
+  function unsureSave() {
+    const e = new Error('Lost track of the save, but it may still be finishing on the server. ' +
+      'Check Immich for the new video before saving again.');
+    e.unsure = true;
+    return e;
+  }
   function jobFailed(e, what) {
     if (e.cancelled) return;
     if (e.status === 401) showSetup('Your API key was rejected. Please paste a new one.');
+    else if (e.unsure) alert(e.message);
     else alert(what + e.message);
   }
   $('busyCancel').onclick = () => cancelPreview();
