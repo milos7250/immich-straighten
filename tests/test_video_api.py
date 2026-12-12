@@ -131,6 +131,7 @@ async def test_render_preview_then_fetch(api, video_jobs, immich_mock, clip_shak
     job_id = r.json()["jobId"]
     job = await wait_job(api, job_id)
     assert job["state"] == "done", job
+    assert job["result"] == {"hdr": False}
 
     token = (await api.post("/api/video/token", json={"assetId": VIDEO_ID}, headers=H)).json()["token"]
     r = await api.get(f"/api/video/media/{token}/preview/{job_id}", headers={"Range": "bytes=0-99"})

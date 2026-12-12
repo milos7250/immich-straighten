@@ -869,6 +869,8 @@ async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session:
                               on_progress=progress, cancel=job.cancel)
         job.output = out
         if kind == "preview":
+            # HDR is only known once the original is probed; the page shows a note for it
+            job.result = {"hdr": media.hdr}
             return
 
         progress("uploading", 0.0)

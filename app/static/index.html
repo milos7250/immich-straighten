@@ -87,6 +87,10 @@
   #busy.show { display: flex; }
   .spinner { width: 38px; height: 38px; border: 4px solid #fff3; border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  #busyBar { width: min(320px, 70vw); height: 8px; border-radius: 4px; background: #fff3; overflow: hidden; }
+  #busyFill { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  #busyPhase { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; min-height: 1.4em; }
+  #hdrNote { text-align: center; color: var(--muted); font-size: 13px; padding: 6px 16px; background: var(--panel); border-top: 1px solid var(--line); }
   .warn { color: #ffd27a; font-size: 14px; }
   .keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin-top: 10px;
           color: var(--muted); font-size: 12px; }
@@ -187,6 +191,7 @@
       <div class="hint" id="cropHint">Drag a corner or edge to crop, or drag inside to move</div>
       <div id="originalBadge" hidden>Original</div>
     </div>
+    <div id="hdrNote" hidden>HDR video: the preview is shown in standard range; the saved video keeps HDR</div>
     <div class="controls">
       <div id="timeline" hidden>
         <button id="playBtn" title="Play / pause (Space)">▶ Play</button>
@@ -213,6 +218,9 @@
           <button data-stab="off">Off</button><button data-stab="gentle">Gentle</button><button data-stab="normal">Normal</button><button data-stab="strong">Strong</button>
         </span>
         <span class="sep"></span>
+        <span class="seg" id="viewSeg" hidden>
+          <button data-view="edit" title="Edit trim and crop (P)">Edit</button><button data-view="preview" title="Play the rendered preview (P)">Preview</button>
+        </span>
         <button id="renderBtn" title="Render the stabilized result to check it (Enter)">Render preview</button>
         <button class="primary" id="saveVideoBtn">Save as new video</button>
       </div>
@@ -288,7 +296,13 @@
   </section>
 </main>
 
-<div id="busy"><div class="spinner"></div><div>Straightening the full-resolution photo…</div></div>
+<div id="busy">
+  <div class="spinner"></div>
+  <div id="busyText">Straightening the full-resolution photo…</div>
+  <div id="busyProgress" hidden><div id="busyBar"><div id="busyFill"></div></div></div>
+  <div id="busyPhase" hidden></div>
+  <button id="busyCancel" hidden>Cancel</button>
+</div>
 
 <script>
 (() => {
@@ -322,7 +336,9 @@
     ksEdge: null,     // {i, x, y, start} while pulling the side from corner i to corner i + 1
     ksActive: null,   // last corner touched, for nudging with the arrow keys
     // null for photos. For videos: {el, token, duration, fps, start, end, stabilize, preview,
-    // previewStale, showPreview}; start and end are seconds from the first displayed frame.
+    // previewStale, showPreview, pel, hdr}; start and end are seconds from the first displayed frame.
+    // `preview` is {jobId, url} of the rendered preview, played by the <video> `pel`; `hdr` is set
+    // once a render has probed the original.
     video: null,
   };
   // Identifies this tab to the video job queue (X-Editor-Session). crypto.randomUUID only exists
@@ -345,7 +361,8 @@
   }
   function show(view) {
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === view));
-    if (view !== 'editor' && state.video) state.video.el.pause();
+    if (view !== 'editor') cancelPreview();   // leaving the editor stops a preview render
+    if (view !== 'editor' && state.video) { state.video.el.pause(); if (state.video.pel) state.video.pel.pause(); }
     if (view === 'editor') requestAnimationFrame(draw);
   }
   function parseAssetId(text) {
@@ -696,7 +713,7 @@
     el.playsInline = true;
     el.preload = 'auto';
     const v = { el, token, duration: 0, fps: 30, start: 0, end: 0, stabilize: 'off',
-                preview: null, previewStale: true, showPreview: false, gen: 0 };
+                preview: null, previewStale: true, showPreview: false, pel: null, hdr: false };
     const loaded = new Promise((resolve, reject) => {
       el.addEventListener('loadedmetadata', resolve, { once: true });
       el.addEventListener('error', () => reject(new Error(VIDEO_ERROR)), { once: true });
@@ -717,7 +734,7 @@
     v.duration = info.duration > 0 && d > 0 ? Math.min(d, info.duration) : (d || info.duration || 0);
     v.end = v.duration;
     state.video = v;
-    watchVideo(v);
+    watchVideo(v, el);
     $('loading').style.display = 'none';
     $('canvas').style.visibility = 'visible';
     $('saveVideoBtn').textContent = info.mine ? 'Save as new video' : 'Save copy to my library';
@@ -728,41 +745,50 @@
     draw();
   }
   function closeVideo() {
+    cancelPreview();   // opening another asset stops a preview render
     const v = state.video;
     if (!v) return;
     state.video = null;
-    v.gen++;
+    dropPreview(v);
     v.el.pause();
     v.el.removeAttribute('src');
     v.el.load();
     v.el.remove();
   }
-  function watchVideo(v) {
-    const el = v.el;
-    const live = () => state.video === v;
+  // `el` is the source video (v.el) or the rendered preview (v.pel).
+  function watchVideo(v, el) {
+    const live = () => state.video === v && (el === v.el || el === v.pel);
     // Redraw on every new frame while playing; `gen` stops callbacks left over from before a pause.
+    let gen = 0;
     const frames = () => {
-      const gen = ++v.gen;
+      const g = ++gen;
       const next = () => el.requestVideoFrameCallback ? el.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
       const tick = () => {
-        if (!live() || gen !== v.gen) return;
+        if (!live() || g !== gen) return;
         onVideoTime();
         if (!el.paused) next();
       };
       next();
     };
     el.addEventListener('play', () => { if (live()) { frames(); syncVideo(); } });
-    el.addEventListener('pause', () => { if (live()) { v.gen++; syncVideo(); draw(); } });
+    el.addEventListener('pause', () => { if (live()) { gen++; syncVideo(); draw(); } });
     el.addEventListener('seeked', () => { if (live()) { updateTimeline(); draw(); } });
-    el.addEventListener('loadeddata', () => { if (live()) draw(); });
+    el.addEventListener('loadeddata', () => { if (live()) { updateTimeline(); draw(); } });
     el.addEventListener('timeupdate', () => { if (live()) onVideoTime(); });   // backstop, ~4 per second
-    el.addEventListener('ended', () => {
-      if (!live()) return;
+    el.addEventListener('ended', () => {   // the preview loops by itself
+      if (!live() || el !== v.el) return;
       el.currentTime = v.start;
       el.play().catch(() => {});
     });
     el.addEventListener('error', () => {
       if (!live()) return;
+      if (el === v.pel) {
+        dropPreview(v);
+        v.previewStale = true;
+        syncControls(); draw();
+        alert("Your browser couldn't play the rendered preview.");
+        return;
+      }
       $('loading').style.display = 'block';
       $('loading').textContent = VIDEO_ERROR;
       $('canvas').style.visibility = 'hidden';
@@ -776,24 +802,86 @@
     draw();
   }
 
+  // The crop to send, or null when there is none. Pressing a crop handle without moving it sets
+  // the crop to the whole frame, which is no crop at all.
+  function videoCrop() {
+    const r = state.crop, near = (a, b) => Math.abs(a - b) < 1e-6;
+    if (!r || (near(r.x0, -0.5) && near(r.y0, -0.5) && near(r.x1, 0.5) && near(r.y1, 0.5))) return null;
+    return r;
+  }
   // The request body for rendering or saving the video.
   function videoEdit() {
     const v = state.video, ms = (t) => Math.round(t * 1000) / 1000;
     const body = { assetId: state.assetId, start: ms(v.start), end: ms(v.end), stabilize: v.stabilize };
-    if (state.crop) body.crop = state.crop;
+    const crop = videoCrop();
+    if (crop) body.crop = crop;
     return body;
   }
   // Any change to trim, crop or stabilization makes a rendered preview out of date.
   function markVideoChanged() {
     const v = state.video;
     if (!v) return;
+    const was = v.showPreview;
     v.previewStale = true;
-    v.showPreview = false;
-    syncVideo();
+    dropPreview(v);
+    if (was) { syncControls(); draw(); } else { syncVideo(); renderKeys(); }
   }
   function videoChanged() {
     const v = state.video;
-    return v.start > 0.05 || v.end < v.duration - 0.05 || !!state.crop || v.stabilize !== 'off';
+    return v.start > 0.05 || v.end < v.duration - 0.05 || !!videoCrop() || v.stabilize !== 'off';
+  }
+  // The rendered preview: shown instead of the source when `showPreview` is on.
+  const previewing = () => !!(state.video && state.video.showPreview && state.video.pel);
+  const player = () => previewing() ? state.video.pel : state.video.el;
+  function playerDuration() {
+    if (!previewing()) return state.video.duration;
+    const d = state.video.pel.duration;
+    return isFinite(d) && d > 0 ? d : 0;
+  }
+  function dropPreview(v) {
+    v.showPreview = false;
+    v.preview = null;
+    const el = v.pel;
+    if (!el) return;
+    v.pel = null;
+    el.pause();
+    el.removeAttribute('src');
+    el.load();
+    el.remove();
+  }
+  function showRenderedPreview(v, job) {
+    dropPreview(v);
+    const url = '/api/video/media/' + encodeURIComponent(v.token) + '/preview/' + encodeURIComponent(job.id);
+    const el = document.createElement('video');
+    el.className = 'vsrc';
+    el.playsInline = true;
+    el.preload = 'auto';
+    el.loop = true;
+    v.pel = el;
+    v.preview = { jobId: job.id, url };
+    v.previewStale = false;
+    v.hdr = !!(job.result && job.result.hdr);
+    watchVideo(v, el);
+    el.src = url;
+    $('stage').append(el);
+    setPreviewShown(true);
+  }
+  // Switch the stage between editing (the source, with the crop) and playing the preview.
+  function setPreviewShown(on) {
+    const v = state.video;
+    if (!v) return;
+    on = on && !!v.pel && !v.previewStale;
+    if (on && !v.showPreview) {
+      v.el.pause();
+      state.cropMode = false;
+      v.showPreview = true;
+      v.pel.currentTime = 0;
+      v.pel.play().catch(() => {});
+    } else if (!on && v.showPreview) {
+      v.showPreview = false;
+      v.pel.pause();
+    }
+    syncControls(); draw();
   }
 
   function fmtTime(t) {
@@ -801,29 +889,38 @@
     const m = Math.floor(d / 600), s = (d % 600) / 10;
     return m + ':' + s.toFixed(1).padStart(4, '0');
   }
+  // The timeline spans the source with its trim handles, or the whole preview while that plays.
   function updateTimeline() {
     const v = state.video;
     if (!v || !v.duration) return;
-    const pct = (t) => clamp(t / v.duration, 0, 1) * 100 + '%';
-    const s = pct(v.start), e = pct(v.end);
+    const pv = previewing(), el = player(), dur = playerDuration() || v.duration;
+    const start = pv ? 0 : v.start, end = pv ? dur : v.end;
+    const pct = (t) => clamp(t / dur, 0, 1) * 100 + '%';
+    const s = pct(start), e = pct(end);
     $('tlOutL').style.left = '0'; $('tlOutL').style.width = s;
     $('tlOutR').style.left = e; $('tlOutR').style.right = '0';
-    $('tlKeep').style.left = s; $('tlKeep').style.width = clamp((v.end - v.start) / v.duration, 0, 1) * 100 + '%';
+    $('tlKeep').style.left = s; $('tlKeep').style.width = clamp((end - start) / dur, 0, 1) * 100 + '%';
     $('tlStart').style.left = s; $('tlEnd').style.left = e;
-    $('tlHead').style.left = pct(v.el.currentTime);
-    $('tlNow').textContent = fmtTime(v.el.currentTime);
-    $('tlDur').textContent = fmtTime(v.duration);
+    $('tlStart').hidden = $('tlEnd').hidden = pv;
+    $('tlHead').style.left = pct(el.currentTime);
+    $('tlNow').textContent = fmtTime(el.currentTime);
+    $('tlDur').textContent = fmtTime(dur);
     $('vStart').textContent = fmtTime(v.start);
     $('vEnd').textContent = fmtTime(v.end);
     $('vLength').textContent = fmtTime(v.end - v.start);
-    $('tlTrack').setAttribute('aria-valuetext', fmtTime(v.el.currentTime));
+    $('tlTrack').setAttribute('aria-valuetext', fmtTime(el.currentTime));
   }
   // Video-only controls: labels, stabilization choice, play, render and save buttons.
   function syncVideo() {
     const v = state.video;
     if (!v) return;
-    $('playBtn').textContent = v.el.paused ? '▶ Play' : '❚❚ Pause';
+    const pv = previewing();
+    $('playBtn').textContent = player().paused ? '▶ Play' : '❚❚ Pause';
     $('stabSeg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.stab === v.stabilize));
+    $('viewSeg').hidden = !v.pel || v.previewStale;
+    $('viewSeg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', (b.dataset.view === 'preview') === pv));
+    // trim and crop are edited on the source, so not while the preview plays
+    for (const id of ['setStartBtn', 'setEndBtn', 'cropBtn']) $(id).disabled = pv;
     $('renderBtn').hidden = v.stabilize === 'off';
     $('renderBtn').disabled = !v.previewStale;
     $('saveVideoBtn').disabled = !videoChanged() || (v.stabilize !== 'off' && (!v.preview || v.previewStale));
@@ -844,18 +941,18 @@
     markVideoChanged();
   }
   function togglePlay() {
-    const el = state.video.el, v = state.video;
+    const el = player(), v = state.video;
     if (el.paused) {
-      if (el.currentTime < v.start || el.currentTime >= v.end - 0.01) el.currentTime = v.start;
+      if (el === v.el && (el.currentTime < v.start || el.currentTime >= v.end - 0.01)) el.currentTime = v.start;
       el.play().catch(() => {});
     } else {
       el.pause();
     }
   }
   function stepVideo(dt) {
-    const v = state.video;
-    v.el.pause();
-    v.el.currentTime = clamp(v.el.currentTime + dt, 0, v.duration);
+    const el = player();
+    el.pause();
+    el.currentTime = clamp(el.currentTime + dt, 0, playerDuration());
     updateTimeline();
   }
   const STABILIZE = ['off', 'gentle', 'normal', 'strong'];
@@ -866,38 +963,36 @@
     renderKeys();
   }
   $('playBtn').onclick = () => { if (state.video) togglePlay(); };
-  $('setStartBtn').onclick = () => { if (state.video) setStart(state.video.el.currentTime); };
-  $('setEndBtn').onclick = () => { if (state.video) setEnd(state.video.el.currentTime); };
+  $('setStartBtn').onclick = () => { if (state.video && !previewing()) setStart(state.video.el.currentTime); };
+  $('setEndBtn').onclick = () => { if (state.video && !previewing()) setEnd(state.video.el.currentTime); };
   $('stabSeg').querySelectorAll('button').forEach((b) => { b.onclick = () => setStabilize(b.dataset.stab); });
-  // Task 8 gives these two their behaviour (render / save jobs with progress).
-  $('renderBtn').onclick = () => {};
-  $('saveVideoBtn').onclick = () => {};
+  $('viewSeg').querySelectorAll('button').forEach((b) => { b.onclick = () => setPreviewShown(b.dataset.view === 'preview'); });
 
   // Timeline: drag a white handle to trim, anywhere else to seek (mouse, pen or touch).
   let tlDrag = null;   // {what: 'start' | 'end' | 'seek', playing}
   function tlTime(e) {
     const r = $('tlTrack').getBoundingClientRect();
-    return clamp((e.clientX - r.left) / r.width, 0, 1) * state.video.duration;
+    return clamp((e.clientX - r.left) / r.width, 0, 1) * playerDuration();
   }
   function tlMove(e) {
     const v = state.video, t = tlTime(e);
     if (tlDrag.what === 'start') { setStart(t); v.el.currentTime = v.start; }
     else if (tlDrag.what === 'end') { setEnd(t); v.el.currentTime = v.end; }
-    else v.el.currentTime = t;
+    else player().currentTime = t;
     updateTimeline();
   }
   $('tlTrack').addEventListener('pointerdown', (e) => {
     const v = state.video;
-    if (!v || !v.duration || e.button > 0) return;
+    if (!v || !v.duration || !playerDuration() || e.button > 0) return;
     const r = $('tlTrack').getBoundingClientRect(), x = e.clientX - r.left;
     const xs = v.start / v.duration * r.width, xe = v.end / v.duration * r.width;
     const tol = e.pointerType === 'touch' ? 22 : 10, ds = Math.abs(x - xs), de = Math.abs(x - xe);
     let what = 'seek';
-    // when the handles overlap, the side of the pointer decides
-    if (Math.min(ds, de) <= tol) what = ds < de || (ds === de && x < xs) ? 'start' : 'end';
+    // when the handles overlap, the side of the pointer decides; the preview has no handles
+    if (!previewing() && Math.min(ds, de) <= tol) what = ds < de || (ds === de && x < xs) ? 'start' : 'end';
     $('tlTrack').setPointerCapture(e.pointerId);
-    tlDrag = { what, playing: !v.el.paused };
-    v.el.pause();
+    tlDrag = { what, playing: !player().paused };
+    player().pause();
     tlMove(e);
     e.preventDefault();
   });
@@ -918,23 +1013,44 @@
   const ctx = canvas.getContext('2d');
   let layout = null;
 
-  function draw() {
-    const img = state.video ? state.video.el : state.img;   // anything drawImage takes
-    if (!img || !$('editor').classList.contains('active')) return;
+  // Room for the canvas on the stage, in CSS px.
+  function stageRoom() {
     const stage = $('stage');
     const pad = 32;
-    const availW = Math.max(50, stage.clientWidth - pad), availH = Math.max(50, stage.clientHeight - pad);
-    const [iw, ih] = mediaSize();
-    const odd = !state.original && state.quarter % 2 === 1;
-    const fw = odd ? ih : iw, fh = odd ? iw : ih;           // frame after quarter turns
-    const k = Math.min(availW / fw, availH / fh);
-    const W = Math.round(fw * k), H = Math.round(fh * k);
+    return [Math.max(50, stage.clientWidth - pad), Math.max(50, stage.clientHeight - pad)];
+  }
+  function sizeCanvas(W, H) {
     const dpr = window.devicePixelRatio || 1;
     if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
       canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
       canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  // The rendered preview, already trimmed, stabilized and cropped: just the frame, no overlays.
+  function drawPreview() {
+    const el = state.video.pel, iw = el.videoWidth, ih = el.videoHeight;
+    if (!iw || !ih) return;   // drawn once its first frame has loaded
+    const [availW, availH] = stageRoom();
+    const k = Math.min(availW / iw, availH / ih);
+    const W = Math.round(iw * k), H = Math.round(ih * k);
+    sizeCanvas(W, H);
+    layout = { W, H, crop: null };
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(el, 0, 0, W, H);
+  }
+
+  function draw() {
+    const img = state.video ? state.video.el : state.img;   // anything drawImage takes
+    if (!img || !$('editor').classList.contains('active')) return;
+    if (previewing()) { drawPreview(); return; }
+    const [availW, availH] = stageRoom();
+    const [iw, ih] = mediaSize();
+    const odd = !state.original && state.quarter % 2 === 1;
+    const fw = odd ? ih : iw, fh = odd ? iw : ih;           // frame after quarter turns
+    const k = Math.min(availW / fw, availH / fh);
+    const W = Math.round(fw * k), H = Math.round(fh * k);
+    sizeCanvas(W, H);
     ctx.fillStyle = '#0a0b0e';
     ctx.fillRect(0, 0, W, H);
     if (state.original) {
@@ -1173,6 +1289,7 @@
     for (const id of ['dial', 'rotL', 'rotR', 'turnSep', 'levelBtn', 'ksBtn', 'saveBtn', 'aspectLabel']) $(id).hidden = vid;
     $('timeline').hidden = !vid;
     $('videoBar').hidden = !vid;
+    $('hdrNote').hidden = !(vid && state.video.hdr);
     $('vAspect').value = state.aspect;
     syncVideo();
     renderKeys();
@@ -1185,9 +1302,12 @@
       list = [[['Space'], 'play / pause'], [['←', '→'], '±1 frame'], [['Shift', '←', '→'], '±1 s'],
               [['I'], 'set start'], [['O'], 'set end'], [['C'], state.cropMode ? 'finish crop' : 'crop'],
               [['S'], 'stabilize'], [['G'], 'grid'], [['E'], 'cropped edges'], [['R'], 'reset']];
-      if (state.video.stabilize !== 'off') list.push([['Enter'], 'render preview']);
+      const v = state.video;
+      if (v.stabilize !== 'off' && v.previewStale) list.push([['Enter'], 'render preview']);
+      if (v.pel && !v.previewStale) list.push([['P'], v.showPreview ? 'edit' : 'play preview']);
       if (state.cropMode) list.push([['Esc'], 'finish crop']);
-      list.push([['\\'], 'hold to see uncropped']);
+      else if (v.showPreview) list.push([['Esc'], 'edit']);
+      if (!v.showPreview) list.push([['\\'], 'hold to see uncropped']);
     } else if (state.keystone && state.ksPreview) {
       list = [[['P', 'Esc'], 'edit corners'], [['[', ']'], 'turn 90°'], [['G'], 'grid'],
               [['K'], 'remove perspective'], [['R'], 'reset']];
@@ -1471,33 +1591,49 @@
 
   document.addEventListener('keydown', (e) => {
     if (!$('editor').classList.contains('active')) return;
+    if (activeJob) {   // a render or save is running: only its Cancel button and Esc do anything
+      if (e.key === 'Escape') cancelPreview();
+      else if ((e.key === ' ' || e.key === 'Enter') && e.target !== $('busyCancel')) e.preventDefault();
+      return;
+    }
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
     if (e.target.tagName === 'SELECT') return;
     if (isOriginalKey(e)) {
-      if (state.img || state.video) setOriginal(true);
+      if (state.img || (state.video && !previewing())) setOriginal(true);
       e.preventDefault();
       return;
     }
     if (state.original) return;   // don't edit what you can't see
     if (state.video) {
-      const v = state.video;
+      const v = state.video, pv = previewing();
       if (e.ctrlKey || e.metaKey || e.altKey) return;   // leave browser shortcuts (reload, save, …) alone
       switch (e.key) {
-        case ' ': togglePlay(); break;
+        case ' ':
+          if (e.target === $('playBtn')) return;   // the focused Play button toggles by itself
+          togglePlay();
+          break;
         case 'ArrowLeft': stepVideo(e.shiftKey ? -1 : -1 / v.fps); break;
         case 'ArrowRight': stepVideo(e.shiftKey ? 1 : 1 / v.fps); break;
-        case 'i': case 'I': setStart(v.el.currentTime); break;
-        case 'o': case 'O': setEnd(v.el.currentTime); break;
-        case 'c': case 'C': $('cropBtn').click(); break;
+        case 'i': case 'I': if (!pv) setStart(v.el.currentTime); break;
+        case 'o': case 'O': if (!pv) setEnd(v.el.currentTime); break;
+        case 'c': case 'C': if (!pv) $('cropBtn').click(); break;
         case 's': case 'S': setStabilize(STABILIZE[(STABILIZE.indexOf(v.stabilize) + 1) % STABILIZE.length]); break;
-        case 'Enter': if (!$('renderBtn').hidden && !$('renderBtn').disabled) $('renderBtn').click(); break;
+        case 'p': case 'P': if (!$('viewSeg').hidden) setPreviewShown(!pv); break;
+        case 'Enter':
+          // only when there is a preview to render; otherwise a focused button gets the Enter
+          if ($('renderBtn').hidden || $('renderBtn').disabled) return;
+          $('renderBtn').click();
+          break;
         case 'g': case 'G': $('gridBtn').click(); break;
         case 'e': case 'E': $('edgesBtn').click(); break;
         case 'r': case 'R': $('resetBtn').click(); break;
-        case 'Escape': if (state.cropMode) $('cropDone').click(); break;
+        case 'Escape':
+          if (state.cropMode) $('cropDone').click();
+          else if (pv) setPreviewShown(false);
+          break;
         default: return;
       }
-      e.preventDefault();   // also stops Space / Enter from pressing a focused button
+      e.preventDefault();   // also stops Space from pressing a focused button
       return;
     }
     const step = e.shiftKey ? 1 : 0.1;
@@ -1532,12 +1668,33 @@
   });
 
   // ----------------------------------------------------------------- save
+  // The "Saved" view, for the result of a photo or video save; `what` lists the edits.
+  function showDone(res, what) {
+    $('doneText').textContent =
+      `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')}). ` +
+      (res.mine
+        ? 'It is in the same albums, and the original is stacked under it.'
+        : 'It is in your own library, with the original\'s date, place and description' +
+          (res.albumsAdded && res.albumsAdded.length
+            ? ', and was added to ' + res.albumsAdded.map(n => '“' + n + '”').join(', ') + '. '
+            : '. ') +
+          'The original belongs to someone else, so it was left as it is and nothing was stacked.');
+    $('doneWarnings').innerHTML = '';
+    for (const w of res.warnings || []) {
+      const p = document.createElement('p'); p.className = 'warn'; p.textContent = '⚠ ' + w;
+      $('doneWarnings').appendChild(p);
+    }
+    $('openNew').href = res.url;
+    show('done');
+  }
   $('saveBtn').onclick = async () => {
     const ks = state.keystone;
     const angle = ks ? state.quarter * 90 : round1(totalAngle());
     const crop = ks ? null : state.crop;
     const keystone = ks ? { points: ks.points.map(p => [p.x, p.y]), aspect: ksAspect() } : undefined;
     if (Math.abs(angle) < 0.05 && !crop && !ks) { alert('Nothing to save yet: rotate or crop the photo first.'); return; }
+    $('busyText').textContent = 'Straightening the full-resolution photo…';
+    $('busyProgress').hidden = true; $('busyPhase').hidden = true; $('busyCancel').hidden = true;
     $('busy').classList.add('show');
     try {
       const r = await api('/api/straighten', {
@@ -1550,22 +1707,7 @@
       if (Math.abs(angle) >= 0.05) what.push(`${angle > 0 ? '+' : ''}${angle}°`);
       if (crop) what.push('custom crop');
       if (ks) what.push('perspective corrected');
-      $('doneText').textContent =
-        `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')}). ` +
-        (res.mine
-          ? 'It is in the same albums, and the original is stacked under it.'
-          : 'It is in your own library, with the original\'s date, place and description' +
-            (res.albumsAdded && res.albumsAdded.length
-              ? ', and was added to ' + res.albumsAdded.map(n => '“' + n + '”').join(', ') + '. '
-              : '. ') +
-            'The original belongs to someone else, so it was left as it is and nothing was stacked.');
-      $('doneWarnings').innerHTML = '';
-      for (const w of res.warnings || []) {
-        const p = document.createElement('p'); p.className = 'warn'; p.textContent = '⚠ ' + w;
-        $('doneWarnings').appendChild(p);
-      }
-      $('openNew').href = res.url;
-      show('done');
+      showDone(res, what);
     } catch (e) {
       if (e.status === 401) showSetup('Your API key was rejected. Please paste a new one.');
       else alert('Could not save: ' + e.message);
@@ -1573,7 +1715,123 @@
       $('busy').classList.remove('show');
     }
   };
-  $('again').onclick = () => show('editor');
+  $('again').onclick = () => show('editor');   // a video keeps its trim, crop and stabilization
+
+  // ----------------------------------------------------------------- video render and save jobs
+  let activeJob = null;   // the job being waited for: {kind, id, stop, deleted, wake}
+  const JOB_PHASES = {
+    queued: 'Waiting for another video to finish', running: 'Starting', downloading: 'Downloading the original',
+    'analysing motion': 'Analysing the camera movement', encoding: 'Encoding', uploading: 'Uploading to Immich',
+    finishing: 'Copying albums and details', done: 'Done',
+  };
+  const MEASURED_PHASES = ['downloading', 'analysing motion', 'encoding'];   // the ones that report progress
+  function cancelledError() { const e = new Error('Cancelled'); e.cancelled = true; return e; }
+  function deleteJob(id, keepalive = false) {
+    fetch('/api/video/job/' + encodeURIComponent(id), {
+      method: 'DELETE', keepalive,
+      headers: { 'X-Immich-Key': state.key, 'X-Editor-Session': editorSession },
+    }).catch(() => {});
+  }
+  // Stop a running preview render (a save always runs to the end).
+  function cancelPreview(keepalive = false) {
+    const job = activeJob;
+    if (!job || job.kind !== 'render' || job.stop) return;
+    job.stop = true;
+    if (job.id) { deleteJob(job.id, keepalive); job.deleted = true; }
+    if (job.wake) job.wake();
+  }
+  // Closing the tab: the server would also give up after 120 s without a poll.
+  window.addEventListener('pagehide', () => cancelPreview(true));
+  function showJobProgress(j) {
+    const measured = MEASURED_PHASES.includes(j.phase), pct = Math.round(clamp(j.progress || 0, 0, 1) * 100);
+    $('busyPhase').textContent = (JOB_PHASES[j.phase] || j.phase || '') + (measured ? ` · ${pct} %` : '…');
+    $('busyProgress').hidden = !measured;
+    $('busyFill').style.width = pct + '%';
+  }
+  // Start a render ('render') or save ('save') of the current edit and wait for it, showing its
+  // progress. Resolves with the finished job; throws its error if it failed, or an error with
+  // `cancelled` set if the preview was cancelled.
+  async function runJob(kind) {
+    const job = { kind, id: null, stop: false, deleted: false, wake: null };
+    const headers = { 'X-Editor-Session': editorSession };
+    const focused = document.activeElement;
+    activeJob = job;
+    $('busyText').textContent = kind === 'render' ? 'Rendering the preview…' : 'Saving the video…';
+    $('busyPhase').hidden = false;
+    showJobProgress({ phase: 'running', progress: 0 });
+    $('busyCancel').hidden = kind !== 'render';
+    $('busy').classList.add('show');
+    if (kind === 'render') $('busyCancel').focus();
+    else if (focused && focused.blur) focused.blur();
+    try {
+      const r = await api('/api/video/' + kind, {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+        body: JSON.stringify(videoEdit()),
+      });
+      job.id = (await r.json()).jobId;
+      let misses = 0;
+      for (;;) {
+        if (job.stop) {
+          if (!job.deleted) deleteJob(job.id);
+          throw cancelledError();
+        }
+        let j = null;
+        try {
+          j = await (await api('/api/video/job/' + encodeURIComponent(job.id), { headers })).json();
+          misses = 0;
+        } catch (e) {
+          if (e.status || ++misses > 5) throw e;   // no answer at all: try again a few times
+        }
+        if (j && !job.stop) {
+          showJobProgress(j);
+          if (j.state === 'done') return j;
+          if (j.state === 'failed') throw new Error(j.error || 'The video could not be processed');
+          if (j.state === 'cancelled') throw new Error('The server stopped this job');
+        }
+        if (!job.stop) await new Promise((resolve) => { job.wake = resolve; setTimeout(resolve, 1000); });
+      }
+    } finally {
+      if (activeJob === job) activeJob = null;
+      $('busy').classList.remove('show');
+      $('busyCancel').hidden = true;
+      if (focused && focused.isConnected && !focused.disabled && focused.focus) focused.focus();
+    }
+  }
+  function jobFailed(e, what) {
+    if (e.cancelled) return;
+    if (e.status === 401) showSetup('Your API key was rejected. Please paste a new one.');
+    else alert(what + e.message);
+  }
+  $('busyCancel').onclick = () => cancelPreview();
+  $('renderBtn').onclick = async () => {
+    const v = state.video;
+    if (!v || activeJob || v.stabilize === 'off' || !v.previewStale) return;
+    const sent = JSON.stringify(videoEdit());
+    try {
+      const job = await runJob('render');
+      // the editor is locked while rendering, but make sure the preview is still for these settings
+      if (state.video !== v || JSON.stringify(videoEdit()) !== sent) return;
+      showRenderedPreview(v, job);
+    } catch (e) {
+      jobFailed(e, 'Could not render the preview: ');
+    }
+  };
+  $('saveVideoBtn').onclick = async () => {
+    const v = state.video;
+    if (!v || activeJob || $('saveVideoBtn').disabled) return;
+    const edit = videoEdit();
+    try {
+      const job = await runJob('save');
+      const what = [];
+      if (v.start > 0.05 || v.end < v.duration - 0.05) what.push(`trimmed to ${fmtTime(edit.start)}–${fmtTime(edit.end)}`);
+      if (edit.crop) what.push('cropped');
+      if (edit.stabilize !== 'off') what.push(`stabilized (${edit.stabilize})`);
+      showDone(job.result, what);
+    } catch (e) {
+      jobFailed(e, 'Could not save: ');
+    }
+  };
 
   // ----------------------------------------------------------------- start
   function route() {
