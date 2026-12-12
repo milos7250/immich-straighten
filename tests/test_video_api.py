@@ -224,3 +224,91 @@ async def test_straighten_refuses_video(api):
     r = await api.post("/api/straighten", json={"assetId": VIDEO_ID, "angle": 5}, headers=H)
     assert r.status_code == 400
     assert "videos" in r.json()["detail"]
+
+
+# --------------------------------------------------------------------------- durations Immich doesn't know yet
+
+ZERO_ID = "55555555-5555-4555-8555-555555555555"
+
+
+async def test_unknown_duration_still_renders(api, video_jobs, immich_mock):
+    # Immich says 0 until its metadata job has run; the probed file decides instead
+    immich_mock.add_asset(ZERO_ID, "VIDEO", duration="0:00:00.00000")
+    r = await api.get(f"/api/asset/{ZERO_ID}", headers=H)
+    assert r.json()["duration"] is None and r.json()["tooLong"] is False
+    r = await api.post("/api/video/render", headers=S, json={"assetId": ZERO_ID, "start": 0, "end": 2})
+    assert r.status_code == 200, r.text
+    job = await wait_job(api, r.json()["jobId"])
+    assert job["state"] == "done", job
+
+
+async def test_end_just_past_file_is_clamped(api, video_jobs, immich_mock):
+    # Immich says 31.5 s but the 3 s file decides; an end within a second of it means "to the end"
+    r = await api.post("/api/video/save", headers=S, json={"assetId": VIDEO_ID, "start": 1.0, "end": 3.6})
+    assert r.status_code == 200, r.text
+    job = await wait_job(api, r.json()["jobId"])
+    assert job["state"] == "done", job
+    # far past the file's end is still an error
+    immich_mock.add_asset(ZERO_ID, "VIDEO", duration="0:00:00.00000")
+    r = await api.post("/api/video/render", headers=S, json={"assetId": ZERO_ID, "start": 0, "end": 10})
+    job = await wait_job(api, r.json()["jobId"])
+    assert job["state"] == "failed"
+    assert "outside" in job["error"]
+
+
+# --------------------------------------------------------------------------- playback proxy
+
+async def test_stream_closes_upstream_and_asks_for_identity(api, immich_mock):
+    token = (await api.post("/api/video/token", json={"assetId": VIDEO_ID}, headers=H)).json()["token"]
+    r = await api.get(f"/api/video/media/{token}/source")
+    assert r.status_code == 200
+    path = f"/assets/{VIDEO_ID}/video/playback"
+    assert immich_mock.headers[path]["accept-encoding"] == "identity"
+    assert immich_mock.closed.count(path) == 1
+
+
+# --------------------------------------------------------------------------- free-space check without a size
+
+async def test_space_check_falls_back_to_content_length(api, video_jobs, immich_mock, monkeypatch):
+    import shutil
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(1, 1, 0))
+    immich_mock.assets[VIDEO_ID]["exifInfo"] = {}
+    r = await api.post("/api/video/render", headers=S, json={"assetId": VIDEO_ID, "start": 0, "end": 1})
+    job = await wait_job(api, r.json()["jobId"])
+    assert job["state"] == "failed"
+    assert job["error"] == "Not enough free space in the work folder for this video"
+    assert not any(video_jobs.originals_dir.iterdir())
+
+
+async def test_unknown_size_downloads_anyway(api, video_jobs, immich_mock):
+    immich_mock.assets[VIDEO_ID]["exifInfo"] = {"fileSizeInByte": 0}
+    immich_mock.send_length = False
+    r = await api.post("/api/video/render", headers=S, json={"assetId": VIDEO_ID, "start": 0, "end": 1})
+    job = await wait_job(api, r.json()["jobId"])
+    assert job["state"] == "done", job
+
+
+# --------------------------------------------------------------------------- no writable work folder
+
+async def test_unwritable_work_dir_keeps_photos_working(api, immich_mock, tmp_path, monkeypatch, caplog):
+    from app import main
+
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setattr(main, "WORK_DIR", blocker / "work")
+    async with main.lifespan(main.app):
+        assert main.jobs is None
+        assert "Video editing disabled" in caplog.text
+        assert (await api.get("/healthz")).status_code == 200
+        assert (await api.get(f"/api/asset/{IMAGE_ID}", headers=H)).status_code == 200
+        r = await api.post("/api/video/render", headers=S, json={"assetId": VIDEO_ID, "start": 0, "end": 1})
+        assert r.status_code == 503
+        assert r.json()["detail"] == "Video editing needs a writable work volume (see the README)"
+        assert (await api.get("/api/video/job/x", headers=S)).status_code == 503
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (200, 100, 50)).save(buf, "JPEG")
+        immich_mock.clip = buf.getvalue()
+        r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5}, headers=H)
+        assert r.status_code == 200, r.text
+    assert main.jobs is None

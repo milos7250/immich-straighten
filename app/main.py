@@ -36,7 +36,6 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
@@ -64,9 +63,6 @@ JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "95"))
 FILENAME_SUFFIX = os.environ.get("FILENAME_SUFFIX", "-straightened")
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/work"))
 MAX_VIDEO_SECONDS = float(os.environ.get("MAX_VIDEO_SECONDS", "600"))
-VIDEO_PREVIEW_HEIGHT = int(os.environ.get("VIDEO_PREVIEW_HEIGHT", "720"))
-VIDEO_CRF = int(os.environ.get("VIDEO_CRF", "18"))
-VIDEO_HDR_CRF = int(os.environ.get("VIDEO_HDR_CRF", "20"))
 VIDEO_FILENAME_SUFFIX = os.environ.get("VIDEO_FILENAME_SUFFIX", "-edited")
 VIDEO_IDLE_SECONDS = float(os.environ.get("VIDEO_IDLE_SECONDS", "1800"))
 Image.MAX_IMAGE_PIXELS = int(os.environ.get("MAX_IMAGE_PIXELS", "400000000"))
@@ -97,17 +93,27 @@ PIXEL_X = 0xA002
 PIXEL_Y = 0xA003
 
 jobs: JobManager | None = None
+NO_WORK_DIR = "Video editing needs a writable work volume (see the README)"
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global jobs
-    jobs = JobManager(WORK_DIR, idle_seconds=VIDEO_IDLE_SECONDS)
-    await jobs.start()
+    manager = JobManager(WORK_DIR, idle_seconds=VIDEO_IDLE_SECONDS)
+    try:
+        await manager.start()
+    except OSError as e:  # PermissionError included
+        # Photo editing doesn't need the work folder, so keep serving it.
+        log.error("Video editing disabled: work folder %s is not writable (%s). "
+                  "Mount a writable volume there, see the README.", WORK_DIR, e.strerror or e)
+        manager = None
+    jobs = manager
     try:
         yield
     finally:
-        await jobs.stop()
+        if manager is not None:
+            await manager.stop()
+        jobs = None
 
 
 app = FastAPI(title="immich-straighten", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -465,8 +471,12 @@ async def me(x_immich_key: str | None = Header(None)):
 
 
 def parse_duration(value) -> float | None:
-    """Immich's "H:MM:SS.ffffff" duration string in seconds; None if missing or unparseable."""
-    if not isinstance(value, str):
+    """Immich's "H:MM:SS.ffffff" duration string in seconds.
+
+    None if missing, unparseable or zero: Immich reports "0:00:00.00000" until its
+    metadata job has read the video, so zero means "not known yet".
+    """
+    if not isinstance(value, str) or "-" in value:
         return None
     try:
         parts = [float(p) for p in value.strip().split(":")]
@@ -477,7 +487,7 @@ def parse_duration(value) -> float | None:
     seconds = 0.0
     for p in parts:
         seconds = seconds * 60 + p
-    return seconds
+    return seconds if seconds > 0 else None
 
 
 @app.get("/api/asset/{asset_id}")
@@ -715,7 +725,7 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
             await step("Copying date, location and description", immich("PUT", f"/assets/{new_id}", key, json=update))
 
     if mine:
-        await step("Stacking the original under the new photo", immich(
+        await step("Stacking the original under the new copy", immich(
             "POST", "/stacks", key, json={"assetIds": [new_id, asset_id]},
         ))
 
@@ -745,6 +755,8 @@ async def video_source(token: str, request: Request):
     except KeyError:
         raise HTTPException(404, "Unknown or expired video link") from None
     headers = _headers(key)
+    # The bytes are passed through untouched, so they must not be compressed on the way.
+    headers["accept-encoding"] = "identity"
     if "range" in request.headers:
         headers["range"] = request.headers["range"]
     try:
@@ -758,10 +770,18 @@ async def video_source(token: str, request: Request):
         await upstream.aclose()
         status = upstream.status_code if upstream.status_code in (400, 401, 403, 404, 416) else 502
         raise HTTPException(status, "Immich could not provide the video")
+
+    async def body():
+        # Closed however the response ends, including the browser hanging up mid-stream.
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            await upstream.aclose()
+
     return StreamingResponse(
-        upstream.aiter_raw(), status_code=upstream.status_code,
-        headers={h: upstream.headers[h] for h in PROXY_HEADERS if h in upstream.headers},
-        background=BackgroundTask(upstream.aclose))
+        body(), status_code=upstream.status_code,
+        headers={h: upstream.headers[h] for h in PROXY_HEADERS if h in upstream.headers})
 
 
 # --------------------------------------------------------------------------- video render and save jobs
@@ -780,8 +800,6 @@ async def download_original(key: str, asset_id: str, info: dict, dest: Path, *,
         dest.touch()
         return
     size = int((info.get("exifInfo") or {}).get("fileSizeInByte") or 0)
-    if shutil.disk_usage(WORK_DIR).free < 3 * size:
-        raise HTTPException(507, "Not enough free space in the work folder for this video")
     path = f"/assets/{asset_id}/original"
     part = dest.with_name(dest.name + ".part")
     try:
@@ -789,6 +807,16 @@ async def download_original(key: str, asset_id: str, info: dict, dest: Path, *,
             if r.status_code >= 400:
                 await r.aread()
                 _raise_for_status("GET", path, r)
+            if not size:
+                try:
+                    size = int(r.headers.get("content-length") or 0)
+                except ValueError:
+                    size = 0
+            if not size:
+                log.info("Size of %s unknown; downloading without a free-space check", asset_id)
+            # The original, the render and ffmpeg's scratch files all need room.
+            if shutil.disk_usage(WORK_DIR).free < 3 * size:
+                raise HTTPException(507, "Not enough free space in the work folder for this video")
             done = 0
             with open(part, "wb") as f:
                 async for chunk in r.aiter_bytes(DOWNLOAD_CHUNK):
@@ -811,13 +839,23 @@ class VideoEditRequest(BaseModel):
     stabilize: Literal["off", "gentle", "normal", "strong"] = "off"
 
 
-def _check_trim(req: VideoEditRequest, duration: float) -> None:
+TRIM_SLACK = 1.0  # seconds an end point may overshoot the duration and still be clamped
+
+
+def _check_trim(req: VideoEditRequest, duration: float) -> float:
+    """Validate the trim against `duration` and return the end point clamped to it.
+
+    The browser plays Immich's transcode, which can be a little shorter or longer than the
+    original, so an end point slightly past the duration means "to the end".
+    """
     if duration > MAX_VIDEO_SECONDS:
         raise HTTPException(400, f"Videos longer than {MAX_VIDEO_SECONDS / 60:g} minutes can't be edited")
-    if req.end > duration + 0.05 or req.start >= duration:
+    if req.end > duration + TRIM_SLACK or req.start >= duration:
         raise HTTPException(400, "The trim points are outside the video")
-    if req.end - req.start < 0.1:
+    end = min(req.end, duration)
+    if end - req.start < 0.1:
         raise HTTPException(400, "The trimmed video is too short")
+    return end
 
 
 def _session(value: str | None) -> str:
@@ -828,7 +866,7 @@ def _session(value: str | None) -> str:
 
 def _jobs() -> JobManager:
     if jobs is None:
-        raise HTTPException(503, "The video job queue is not running")
+        raise HTTPException(503, NO_WORK_DIR)
     return jobs
 
 
@@ -842,8 +880,8 @@ async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session:
         raise HTTPException(400, "This is not a video")
     duration = parse_duration(info.get("duration"))
     if duration is not None:
-        _check_trim(req, duration)
-        if (kind == "save" and req.start < 0.05 and req.end >= duration - 0.05
+        end = _check_trim(req, duration)
+        if (kind == "save" and req.start < 0.05 and end >= duration - 0.05
                 and req.crop is None and req.stabilize == "off"):
             raise HTTPException(400, "Nothing to change")
     elif req.end - req.start < 0.1:
@@ -861,9 +899,10 @@ async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session:
         await download_original(key, asset_id, info, src,
                                 on_progress=lambda v: progress("downloading", v))
         media = await asyncio.to_thread(probe, src)
-        # Immich's duration can be missing or differ slightly from the file's own
-        _check_trim(req, media.duration)
-        edit = Edit(req.start, min(req.end, media.duration), crop, req.stabilize)
+        # Immich's duration can be missing or differ slightly from the file's own: the
+        # trim is checked again against the file, and an end just past it is clamped.
+        end = _check_trim(req, media.duration)
+        edit = Edit(req.start, end, crop, req.stabilize)
         out = job.dir / f"{kind}.mp4"
         result = await render(src, media, edit, out, preview=kind == "preview", work=job.dir,
                               on_progress=progress, cancel=job.cancel)

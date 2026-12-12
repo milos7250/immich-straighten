@@ -120,12 +120,17 @@ GOOD_KEY = "good-key"
 class _Stream(httpx.AsyncByteStream):
     """Like a real network body: read once, in chunks (what client.send(stream=True) gives)."""
 
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, on_close=None):
         self.data = data
+        self.on_close = on_close
 
     async def __aiter__(self):
         for i in range(0, len(self.data), 4096):
             yield self.data[i:i + 4096]
+
+    async def aclose(self):
+        if self.on_close:
+            self.on_close()
 
 
 class ImmichMock:
@@ -136,6 +141,9 @@ class ImmichMock:
         self.calls: list[tuple[str, str]] = []
         self.requests: list[tuple[str, str, object]] = []  # (method, path, JSON body or None)
         self.bad_keys: dict[str, int] = {}  # key -> status to answer with
+        self.headers: dict[str, httpx.Headers] = {}  # path -> headers of the last request to it
+        self.closed: list[str] = []  # paths whose streamed bodies were closed
+        self.send_length = True  # Content-Length on downloads, like Immich
         self.add_asset(VIDEO_ID, "VIDEO", duration="0:00:31.500000", name="MVI_0001.MOV")
         self.add_asset(LONG_VIDEO_ID, "VIDEO", duration="0:11:40.000000", name="long.mp4")
         self.add_asset(IMAGE_ID, "IMAGE", duration="0:00:00.00000", name="IMG_0001.JPG")
@@ -156,6 +164,7 @@ class ImmichMock:
         except ValueError:
             body = None
         self.requests.append((request.method, path, body))
+        self.headers[path] = request.headers
         key = request.headers.get("x-api-key")
         if key in self.bad_keys:
             return httpx.Response(self.bad_keys[key], json={"message": "nope"})
@@ -172,15 +181,18 @@ class ImmichMock:
             if m[2] is None:
                 return httpx.Response(200, json=asset)
             data = self.clip
+            close = lambda: self.closed.append(path)  # noqa: E731
             rng = _re.fullmatch(r"bytes=(\d+)-(\d*)", request.headers.get("range", ""))
             if m[2] == "video/playback" and rng:
                 a = int(rng[1])
                 b = min(int(rng[2]) if rng[2] else len(data) - 1, len(data) - 1)
-                return httpx.Response(206, stream=_Stream(data[a:b + 1]), headers={
+                return httpx.Response(206, stream=_Stream(data[a:b + 1], close), headers={
                     "Content-Type": "video/mp4", "Accept-Ranges": "bytes",
                     "Content-Range": f"bytes {a}-{b}/{len(data)}"})
-            return httpx.Response(200, stream=_Stream(data), headers={
-                "Content-Type": "video/mp4", "Accept-Ranges": "bytes"})
+            headers = {"Content-Type": "video/mp4", "Accept-Ranges": "bytes"}
+            if self.send_length:
+                headers["Content-Length"] = str(len(data))
+            return httpx.Response(200, stream=_Stream(data, close), headers=headers)
         if path == "/albums":
             return httpx.Response(200, json=[])
         return httpx.Response(200, json={})  # copy, tags, stacks, album adds: recorded in .calls

@@ -6,6 +6,7 @@ import pytest
 from conftest import ffprobe_stream, luma_average
 
 from app import video
+from app.main import parse_duration
 from app.video import Edit, MediaInfo, VideoError, crop_filter, probe, render
 
 
@@ -123,3 +124,23 @@ async def test_render_cancel(clip_shaky, tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await render(clip_shaky, probe(clip_shaky), Edit(0, 3, None, "strong"), tmp_path / "o.mp4",
                      preview=False, work=tmp_path, on_progress=lambda *a: None, cancel=ev)
+
+
+# --------------------------------------------------------------------------- Immich durations
+
+@pytest.mark.parametrize("value, expected", [
+    (None, None),
+    (42, None),
+    ("", None),
+    ("garbage", None),
+    ("1:2:3:4", None),
+    ("0:00:00.00000", None),
+    ("0:00:31.500000", 31.5),
+    ("1:00:00", 3600.0),
+    ("-0:00:05", None),
+    ("0:00:-5", None),
+    ("0:00:nan", None),
+    ("0:00:inf", None),
+])
+def test_parse_duration(value, expected):
+    assert parse_duration(value) == expected

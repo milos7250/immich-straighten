@@ -335,11 +335,16 @@ async def test_start_clears_work_dir(tmp_path):
     (work / "jobs" / "old" / "f").write_text("x")
     (work / "originals").mkdir()
     (work / "originals" / "o").write_text("x")
+    (work / "lost+found").mkdir()
+    (work / "keep.txt").write_text("x")
     m = JobManager(work, idle_seconds=10)
     await m.start()
     try:
         assert list((work / "jobs").iterdir()) == []
         assert list((work / "originals").iterdir()) == []
+        # anything else on the volume isn't ours to delete
+        assert (work / "lost+found").is_dir()
+        assert (work / "keep.txt").read_text() == "x"
     finally:
         await m.stop()
 
@@ -370,3 +375,27 @@ def test_expired_tokens_dropped_on_issue():
     now[0] = 20
     t.issue("k", "b")
     assert old not in t._tokens
+
+
+def test_tokens_slide_while_used():
+    now = [0.0]
+    t = Tokens(ttl=10, clock=lambda: now[0])
+    tok = t.issue("k", "a")
+    for _ in range(5):  # used every 8 s: well past the 10 s TTL in total
+        now[0] += 8
+        assert t.resolve(tok) == ("k", "a")
+    now[0] += 11  # then left alone for longer than the TTL
+    with pytest.raises(KeyError):
+        t.resolve(tok)
+
+
+def test_tokens_hard_cap():
+    now = [0.0]
+    t = Tokens(ttl=10, clock=lambda: now[0], max_age=25)
+    tok = t.issue("k", "a")
+    for at in (8, 16, 24):
+        now[0] = at
+        t.resolve(tok)
+    now[0] = 25.5  # within the sliding TTL but past the cap
+    with pytest.raises(KeyError):
+        t.resolve(tok)

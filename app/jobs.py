@@ -87,12 +87,12 @@ class JobManager:
     # -- lifecycle -------------------------------------------------------
 
     async def start(self) -> None:
-        if self.work_dir.exists():
-            for child in self.work_dir.iterdir():
-                if child.is_dir() and not child.is_symlink():
-                    shutil.rmtree(child, ignore_errors=True)
-                else:
-                    child.unlink(missing_ok=True)
+        # Only our own folders: the work volume may be a bind mount holding other files.
+        for path in (self.jobs_dir, self.originals_dir):
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.originals_dir.mkdir(parents=True, exist_ok=True)
         self._tasks = [
@@ -260,21 +260,34 @@ class JobManager:
 
 
 class Tokens:
-    def __init__(self, ttl: float = 3600, clock: Callable[[], float] = time.monotonic):
+    """Media tokens for the browser's <video> element, which can't send headers.
+
+    Expiry slides: every successful resolve extends a token by `ttl`, so an editor left
+    open keeps playing, but never past `max_age` after it was issued.
+    """
+
+    def __init__(self, ttl: float = 3600, clock: Callable[[], float] = time.monotonic,
+                 max_age: float = 12 * 3600):
         self.ttl = ttl
+        self.max_age = max_age
         self._clock = clock
-        self._tokens: dict[str, tuple[str, str, float]] = {}
+        # token -> (key, asset id, expires at, hard limit)
+        self._tokens: dict[str, tuple[str, str, float, float]] = {}
 
     def issue(self, key: str, asset_id: str) -> str:
         now = self._clock()
         self._tokens = {t: v for t, v in self._tokens.items() if v[2] > now}
         token = secrets.token_urlsafe(32)
-        self._tokens[token] = (key, asset_id, now + self.ttl)
+        limit = now + self.max_age
+        self._tokens[token] = (key, asset_id, min(now + self.ttl, limit), limit)
         return token
 
     def resolve(self, token: str) -> tuple[str, str]:
         entry = self._tokens.get(token)
-        if entry is None or entry[2] <= self._clock():
+        now = self._clock()
+        if entry is None or entry[2] <= now:
             self._tokens.pop(token, None)
             raise KeyError(token)
-        return entry[0], entry[1]
+        key, asset_id, _, limit = entry
+        self._tokens[token] = (key, asset_id, min(now + self.ttl, limit), limit)
+        return key, asset_id
