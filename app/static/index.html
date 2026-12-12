@@ -361,7 +361,7 @@
   }
   function show(view) {
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === view));
-    if (view !== 'editor') cancelPreview();   // leaving the editor stops a preview render
+    if (view !== 'editor') { cancelPreview(); releasePendingVideo(); }   // leaving the editor stops a render or load
     if (view !== 'editor' && state.video) { state.video.el.pause(); if (state.video.pel) state.video.pel.pause(); }
     if (view === 'editor') requestAnimationFrame(draw);
   }
@@ -688,6 +688,7 @@
       }
       draw();
     } catch (e) {
+      if (e.cancelled || state.assetId !== id) return;   // another asset was opened meanwhile
       if (e.status === 401) return showSetup('Your API key was rejected. Please paste a new one.');
       $('loading').style.display = 'block';
       $('loading').textContent = e.message;
@@ -696,9 +697,25 @@
 
   // ----------------------------------------------------------------- open a video
   const VIDEO_ERROR = "Your browser can't play this video, or Immich has no playable version of it yet.";
+  // The video element still loading its metadata, so opening something else can let go of it.
+  let pendingVideo = null;   // { el, abort }
+  function releasePendingVideo() {
+    const p = pendingVideo;
+    if (!p) return;
+    pendingVideo = null;
+    p.el.removeAttribute('src'); p.el.load(); p.el.remove();
+    p.abort();
+  }
+  // Videos have no tilt, turns, levelling or perspective. Photo keys pressed while the video was
+  // loading must not leave any of them behind.
+  function clearPhotoEdits() {
+    state.quarter = 0; state.fine = 0; state.level = false;
+    state.keystone = null; state.ksPreview = false; state.ksDrag = null; state.ksEdge = null; state.ksActive = null;
+    srcCache = null; ksResult = null;
+  }
   async function openVideo(id, info) {
     if (info.tooLong) throw new Error('This video is too long to edit here.');
-    state.level = false;
+    clearPhotoEdits();
     syncControls();
     $('loading').textContent = 'Loading video…';
     const { token } = await (await api('/api/video/token', {
@@ -717,6 +734,8 @@
     const loaded = new Promise((resolve, reject) => {
       el.addEventListener('loadedmetadata', resolve, { once: true });
       el.addEventListener('error', () => reject(new Error(VIDEO_ERROR)), { once: true });
+      releasePendingVideo();
+      pendingVideo = { el, abort: () => reject(Object.assign(new Error('cancelled'), { cancelled: true })) };
     });
     el.src = '/api/video/media/' + encodeURIComponent(token) + '/source';
     $('stage').append(el);
@@ -726,13 +745,18 @@
     } catch (e) {
       el.removeAttribute('src'); el.load(); el.remove();
       throw e;
+    } finally {
+      if (pendingVideo && pendingVideo.el === el) pendingVideo = null;
     }
     if (state.assetId !== id) { el.removeAttribute('src'); el.load(); el.remove(); return; }
     // Immich's duration can be missing (or 0 before its metadata job ran) or differ slightly from
-    // the stream's; the server checks the trim against Immich's, so use the shorter one.
+    // the stream's (a transcode). The timeline uses the shorter one; "to the end" is sent as the
+    // longer one, so no tail is lost, and the server clamps it to the file's own length.
     const d = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
     v.duration = info.duration > 0 && d > 0 ? Math.min(d, info.duration) : (d || info.duration || 0);
+    v.fullEnd = Math.max(d, info.duration || 0, v.duration);
     v.end = v.duration;
+    clearPhotoEdits();   // photo keys may have been pressed while loading
     state.video = v;
     watchVideo(v, el);
     $('loading').style.display = 'none';
@@ -746,6 +770,7 @@
   }
   function closeVideo() {
     cancelPreview();   // opening another asset stops a preview render
+    releasePendingVideo();   // and a video still loading
     const v = state.video;
     if (!v) return;
     state.video = null;
@@ -812,7 +837,8 @@
   // The request body for rendering or saving the video.
   function videoEdit() {
     const v = state.video, ms = (t) => Math.round(t * 1000) / 1000;
-    const body = { assetId: state.assetId, start: ms(v.start), end: ms(v.end), stabilize: v.stabilize };
+    const end = v.end >= v.duration - 1e-6 ? Math.ceil(v.fullEnd * 1000) / 1000 : ms(v.end);
+    const body = { assetId: state.assetId, start: ms(v.start), end, stabilize: v.stabilize };
     const crop = videoCrop();
     if (crop) body.crop = crop;
     return body;
@@ -1379,6 +1405,7 @@
       const v = state.video;
       v.start = 0; v.end = v.duration; v.stabilize = 'off';
       state.crop = null; state.aspect = 'free'; state.aspectSwap = false;
+      clearPhotoEdits();
       markVideoChanged(); syncControls(); draw();
       return;
     }
@@ -1604,6 +1631,7 @@
       return;
     }
     if (state.original) return;   // don't edit what you can't see
+    if (!state.img && !state.video) return;   // still loading: photo keys would edit a video
     if (state.video) {
       const v = state.video, pv = previewing();
       if (e.ctrlKey || e.metaKey || e.altKey) return;   // leave browser shortcuts (reload, save, …) alone
@@ -1845,7 +1873,7 @@
     try {
       const job = await runJob('save');
       const what = [];
-      if (v.start > 0.05 || v.end < v.duration - 0.05) what.push(`trimmed to ${fmtTime(edit.start)}–${fmtTime(edit.end)}`);
+      if (v.start > 0.05 || v.end < v.duration - 0.05) what.push(`trimmed to ${fmtTime(v.start)}–${fmtTime(v.end)}`);
       if (edit.crop) what.push('cropped');
       if (edit.stabilize !== 'off') what.push(`stabilized (${edit.stabilize})`);
       showDone(job.result, what);
