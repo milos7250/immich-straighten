@@ -1,11 +1,38 @@
 """Video helpers built on ffmpeg/ffprobe. Framework-free."""
 
+import asyncio
+import collections
+import contextlib
 import json
+import os
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 HDR_TRANSFERS = ("arib-std-b67", "smpte2084")
+
+PREVIEW_HEIGHT = int(os.environ.get("VIDEO_PREVIEW_HEIGHT", "720"))
+CRF = int(os.environ.get("VIDEO_CRF", "18"))
+HDR_CRF = int(os.environ.get("VIDEO_HDR_CRF", "20"))
+
+Strength = Literal["off", "gentle", "normal", "strong"]
+
+# strength -> (vidstabdetect shakiness, vidstabtransform smoothing in frames).
+# Plan's starting values, kept after measuring 720p previews of a 13 s handheld
+# Canon EOS 100D clip: high-frequency jitter 0.99 px/frame unstabilized ->
+# 0.39 / 0.34 / 0.33, peak motion 15.7 -> 5.1 / 4.1 / 3.2 px/frame, static
+# optzoom 1.7 / 2.7 / 4.5 %. Not yet judged by eye.
+STRENGTHS: dict[str, tuple[int, int]] = {
+    "gentle": (4, 10),
+    "normal": (6, 20),
+    "strong": (8, 40),
+}
+
+TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+           "tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+UNSHARP = "unsharp=5:5:0.8:3:3:0.4"
 
 
 class VideoError(Exception):
@@ -24,6 +51,7 @@ class MediaInfo:
     color_transfer: str | None
     color_space: str | None
     rotation: int  # 0, 90, 180 or 270
+    color_range: str | None = None  # "tv" (limited) or "pc" (full)
 
 
 def _parse_rate(value: str | None) -> float:
@@ -91,4 +119,157 @@ def probe(path: Path) -> MediaInfo:
         color_transfer=transfer,
         color_space=video.get("color_space"),
         rotation=rotation,
+        color_range=video.get("color_range")
+        or ("pc" if str(video.get("pix_fmt", "")).startswith("yuvj") else None),
     )
+
+
+@dataclass(frozen=True)
+class Edit:
+    start: float  # seconds from the first displayed frame
+    end: float
+    crop: tuple[float, float, float, float] | None  # x0, y0, x1, y1 from the centre
+    strength: Strength
+
+
+def _even(value: float) -> int:
+    return int(value) // 2 * 2
+
+
+def crop_filter(info: MediaInfo, crop: tuple[float, float, float, float]) -> str:
+    x0, y0, x1, y1 = (min(max(v, -0.5), 0.5) for v in crop)
+    w = max(2, min(_even((x1 - x0) * info.width), _even(info.width)))
+    h = max(2, min(_even((y1 - y0) * info.height), _even(info.height)))
+    x = min(_even((0.5 + x0) * info.width), _even(info.width - w))
+    y = min(_even((0.5 + y0) * info.height), _even(info.height - h))
+    return f"crop={w}:{h}:{x}:{y}"
+
+
+def _preview_size(info: MediaInfo) -> MediaInfo:
+    """`info` with the displayed size the preview is scaled to."""
+    height = _even(min(info.height, PREVIEW_HEIGHT))
+    width = max(2, round(info.width * height / info.height / 2) * 2)
+    return replace(info, width=width, height=height)
+
+
+def _filters(info: MediaInfo, edit: Edit, preview: bool, detect: bool) -> str:
+    """The video filter chain for the motion-analysis pass or the encoding pass."""
+    chain = []
+    if info.color_range == "pc" and not detect:
+        chain.append("scale=in_range=full:out_range=tv")
+    stabilize = edit.strength != "off"
+    if preview and stabilize:
+        # scale first so the motion data is in the pixel units it is applied to
+        info = _preview_size(info)
+        chain.append(f"scale={info.width}:{info.height}")
+    if stabilize:
+        shakiness, smoothing = STRENGTHS[edit.strength]
+        if detect:
+            chain.append(f"vidstabdetect=shakiness={shakiness}:accuracy=15:result=motion.trf")
+            return ",".join(chain)
+        if preview and info.hdr:
+            chain.append(TONEMAP)  # vidstab is 8-bit only; tone-map before it
+        chain.append(f"vidstabtransform=input=motion.trf:smoothing={smoothing}"
+                     f":optzoom=1:interpol=bicubic,{UNSHARP}")
+    chain.append(crop_filter(info, edit.crop or (-0.5, -0.5, 0.5, 0.5)))
+    if preview:
+        if not stabilize:
+            chain.append(f"scale=-2:'min(ih,{PREVIEW_HEIGHT})'")
+            if info.hdr:
+                chain.append(TONEMAP)
+        chain.append("format=yuv420p")
+    else:
+        chain.append("format=yuv420p10le" if info.hdr else "format=yuv420p")
+    return ",".join(chain)
+
+
+def _encoder(info: MediaInfo, preview: bool) -> list[str]:
+    if preview:
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                "-pix_fmt", "yuv420p", "-color_range", "tv"]
+    if not info.hdr:
+        return ["-c:v", "libx264", "-preset", "medium", "-crf", str(CRF),
+                "-pix_fmt", "yuv420p", "-color_range", "tv"]
+    args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(HDR_CRF),
+            "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]
+    params = ["log-level=error"]
+    for flag, param, value in (("-color_primaries", "colorprim", info.color_primaries),
+                               ("-color_trc", "transfer", info.color_transfer),
+                               ("-colorspace", "colormatrix", info.color_space)):
+        if value:
+            args += [flag, value]
+            params.append(f"{param}={value}")
+    return args + ["-x265-params", ":".join(params)]
+
+
+async def _run_ffmpeg(args: list[str], cwd: Path, duration: float, phase: str,
+                      on_progress: Callable[[str, float], None],
+                      cancel: asyncio.Event | None) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args,
+        "-progress", "pipe:1", "-nostats",
+        cwd=cwd, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    stderr: collections.deque[str] = collections.deque(maxlen=20)
+
+    async def read_stderr() -> None:
+        async for line in proc.stderr:
+            stderr.append(line.decode(errors="replace").rstrip())
+
+    async def kill_on_cancel() -> None:
+        await cancel.wait()
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+
+    tasks = [asyncio.create_task(read_stderr())]
+    if cancel is not None:
+        tasks.append(asyncio.create_task(kill_on_cancel()))
+    try:
+        on_progress(phase, 0.0)
+        async for raw in proc.stdout:
+            key, _, value = raw.decode(errors="replace").strip().partition("=")
+            if key == "out_time_us" and value.isdigit() and duration > 0:
+                on_progress(phase, min(int(value) / 1e6 / duration, 1.0))
+            elif key == "progress" and value == "end":
+                on_progress(phase, 1.0)
+        await proc.wait()
+        await tasks[0]
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+        for task in tasks:
+            task.cancel()
+    if cancel is not None and cancel.is_set():
+        raise asyncio.CancelledError
+    if proc.returncode != 0:
+        raise VideoError(stderr[-1] if stderr else f"ffmpeg failed ({proc.returncode})")
+
+
+async def render(src: Path, info: MediaInfo, edit: Edit, out: Path, *, preview: bool,
+                 work: Path, on_progress: Callable[[str, float], None],
+                 cancel: asyncio.Event | None = None) -> MediaInfo:
+    """Trim, stabilize, crop and encode `src` into `out`; returns `probe(out)`."""
+    src, out, work = src.resolve(), out.resolve(), work.resolve()
+    duration = edit.end - edit.start
+    # ffmpeg runs in `work`, so the motion file needs no escaping inside the filter
+    seek = ["-ss", f"{edit.start:.6f}", "-t", f"{duration:.6f}", "-i", str(src)]
+    try:
+        if edit.strength != "off":
+            await _run_ffmpeg(
+                [*seek, "-map", "0:v:0", "-vf", _filters(info, edit, preview, detect=True),
+                 "-f", "null", "-"],
+                work, duration, "analysing motion", on_progress, cancel)
+        await _run_ffmpeg(
+            [*seek, "-map", "0:v:0", "-map", "0:a:0?",
+             "-vf", _filters(info, edit, preview, detect=False),
+             *_encoder(info, preview), "-c:a", "aac", "-b:a", "192k",
+             "-map_metadata", "0", "-movflags", "+faststart+use_metadata_tags",
+             "-f", "mp4", str(out)],
+            work, duration, "encoding", on_progress, cancel)
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
+    return await asyncio.to_thread(probe, out)

@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 
@@ -10,6 +11,26 @@ def _ffmpeg(*args: str) -> None:
         check=True,
         capture_output=True,
     )
+
+
+def ffprobe_stream(path: Path) -> dict:
+    """The first video stream of `path` as ffprobe reports it."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams",
+         "-print_format", "json", str(path)],
+        check=True, capture_output=True, text=True,
+    )
+    return json.loads(result.stdout)["streams"][0]
+
+
+def luma_average(path: Path) -> float:
+    """Average luma (0-255) of the first frame of `path`."""
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-i", str(path), "-frames:v", "1",
+         "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG", "-f", "null", "-"],
+        check=True, capture_output=True, text=True,
+    )
+    return float(result.stderr.split("lavfi.signalstats.YAVG=")[1].split()[0])
 
 
 @pytest.fixture(scope="session")
@@ -66,6 +87,18 @@ def clip_shaky(tmp_path_factory) -> Path:
         "-f", "lavfi", "-i", "testsrc2=size=720x440:rate=30:duration=3",
         "-vf", "crop=640:360:'40+sin(t*13)*8':'40+sin(t*17)*8'",
         "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        str(out),
+    )
+    return out
+
+
+@pytest.fixture(scope="session")
+def clip_fullrange(tmp_path_factory) -> Path:
+    """Black frames in full-range (yuvj420p) H.264, like the Canon EOS 100D records."""
+    out = tmp_path_factory.mktemp("clips") / "fullrange.mp4"
+    _ffmpeg(
+        "-f", "lavfi", "-i", "color=c=black:size=320x180:rate=30:duration=1",
+        "-c:v", "libx264", "-pix_fmt", "yuvj420p",
         str(out),
     )
     return out
