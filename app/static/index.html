@@ -1856,6 +1856,7 @@
   $('renderBtn').onclick = async () => {
     const v = state.video;
     if (!v || activeJob || v.stabilize === 'off' || !v.previewStale) return;
+    v.el.pause();                    // no sound or looping behind the progress overlay
     const sent = JSON.stringify(videoEdit());
     try {
       const job = await runJob('render');
@@ -1869,6 +1870,8 @@
   $('saveVideoBtn').onclick = async () => {
     const v = state.video;
     if (!v || activeJob || $('saveVideoBtn').disabled) return;
+    v.el.pause();                    // no sound or looping behind the progress overlay
+    if (v.pel) v.pel.pause();
     const edit = videoEdit();
     try {
       const job = await runJob('save');
