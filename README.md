@@ -52,6 +52,8 @@ Open a video the same way as a photo. The original is never changed, and the edi
 
 Videos need the `work` volume from `docker-compose.yml`, where originals and renders are kept while you edit. They are deleted automatically.
 
+Don't need videos? Version v1.1.0 is the simpler photo-only editor (see [Install](#1-get-the-code)).
+
 ## Requirements
 
 - **Immich** running in Docker. Developed and tested with Immich **v3.4**; older versions may lack API features this uses.
@@ -71,6 +73,8 @@ Videos need the `work` volume from `docker-compose.yml`, where originals and ren
 git clone <this repository's URL> immich-straighten
 cd immich-straighten
 ```
+
+**Photos only?** If you don't need video editing, use version **v1.1.0**: `git clone --branch v1.1.0 <this repository's URL> immich-straighten`. It's the simpler photo-only editor. It has no ffmpeg, so the image is smaller, and it needs no `work` volume and less CPU. In Portainer, set the repository reference to `refs/tags/v1.1.0`.
 
 ### 2. Configure `docker-compose.yml`
 
