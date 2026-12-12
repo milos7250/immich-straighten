@@ -166,9 +166,17 @@ docker compose up -d --build
 
 With a prebuilt image, build and copy it again as in step 3, then recreate the container. `docker image prune` on the host removes the old, now untagged, image.
 
+**Updating from a photo-only version (v1.x) to one with video editing:** `git pull` doesn't change a compose file you have edited, or a Portainer stack, so add these to it by hand (compare with the current `docker-compose.yml`):
+
+- the `work` volume: `- work:/work` under the service's `volumes:`, and `work: {}` under a top-level `volumes:`;
+- `pids_limit: 512` (it was lower), because ffmpeg and the encoders start many threads.
+
+Without a writable `work` volume, photos still work but video editing is turned off, and the log says so. If you use a bind mount (a host folder) instead of a named volume, the container's user `nobody` must be able to write to it, e.g. `chown 65534:65534` on the host folder. If you change `WORK_DIR`, change the volume's mount point to the same path.
+
 ## Security
 
-- **Stores nothing:** the server keeps no data and no keys. Every Immich call uses the user's own API key, so Immich enforces what each person may see and change.
+- **No keys on disk:** the server writes no API keys or settings anywhere. Every Immich call uses the user's own API key, so Immich enforces what each person may see and change.
+- **Videos:** the browser's video player can't send the key with its requests, so while a video is open the server holds the key in memory behind a random link token. The token expires an hour after it was last used (12 hours at most), and is lost when the container restarts. During a render or save the key is also held in memory until the job ends. The video's original and the renders are kept in the `work` volume while you edit, and deleted automatically once unused for `VIDEO_IDLE_SECONDS` (30 minutes by default) and whenever the container starts.
 - **Page lockdown:** a Content-Security-Policy lets only the page's own script run, and the page can't be embedded in other sites. Names and messages from Immich are always shown as text.
 - **Container limits:** the container runs as an unprivileged user, with a read-only filesystem, no Linux capabilities, a process limit and a memory limit. Video work files go only to the `work` volume. This matters because it decodes photos that other people may have uploaded.
 - **Hotkey:** the optional hotkey trusts this container with your Immich pages; see its warning above.

@@ -1,7 +1,8 @@
 """immich-straighten: straighten photos by any angle, with a live preview.
 
 The browser sends the user's own Immich API key with every request
-(header X-Immich-Key); this service never stores it. On save it:
+(header X-Immich-Key); this service never writes it to disk (video playback and
+video jobs hold it in memory for a while, see app.jobs.Tokens). On save it:
   1. downloads the full-resolution original from Immich,
   2. rotates it by the chosen angle and crops away the empty corners
      (or to the user's own crop, which must stay inside the rotated photo),
