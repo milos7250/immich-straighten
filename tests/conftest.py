@@ -134,6 +134,7 @@ class ImmichMock:
         self.assets: dict[str, dict] = {}
         self.uploads: list[dict] = []
         self.calls: list[tuple[str, str]] = []
+        self.requests: list[tuple[str, str, object]] = []  # (method, path, JSON body or None)
         self.bad_keys: dict[str, int] = {}  # key -> status to answer with
         self.add_asset(VIDEO_ID, "VIDEO", duration="0:00:31.500000", name="MVI_0001.MOV")
         self.add_asset(LONG_VIDEO_ID, "VIDEO", duration="0:11:40.000000", name="long.mp4")
@@ -150,6 +151,11 @@ class ImmichMock:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/api")
         self.calls.append((request.method, path))
+        try:
+            body = json.loads(request.content) if request.content else None
+        except ValueError:
+            body = None
+        self.requests.append((request.method, path, body))
         key = request.headers.get("x-api-key")
         if key in self.bad_keys:
             return httpx.Response(self.bad_keys[key], json={"message": "nope"})

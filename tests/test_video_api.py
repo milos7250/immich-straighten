@@ -55,3 +55,171 @@ async def test_stream_unknown_token(api):
 async def test_csp_allows_media(api):
     r = await api.get("/")
     assert "media-src 'self' blob:" in r.headers["content-security-policy"]
+
+
+# --------------------------------------------------------------------------- render and save jobs
+
+import asyncio
+import io
+from collections import namedtuple
+
+from PIL import Image
+
+from app.jobs import JobManager
+from tests.conftest import ffprobe_stream
+
+S = {**H, "X-Editor-Session": "session-1"}
+FINAL = ("done", "failed", "cancelled")
+
+
+@pytest.fixture
+async def video_jobs(api, tmp_path, monkeypatch):
+    from app import main
+
+    manager = JobManager(tmp_path, idle_seconds=1800)
+    monkeypatch.setattr(main, "jobs", manager)
+    await manager.start()
+    yield manager
+    await manager.stop()
+
+
+def use_clip(mock, path):
+    mock.clip = path.read_bytes()
+    for asset in mock.assets.values():
+        asset["exifInfo"]["fileSizeInByte"] = len(mock.clip)
+
+
+async def wait_job(api, job_id, headers=S, timeout=60):
+    async def poll():
+        while True:
+            r = await api.get(f"/api/video/job/{job_id}", headers=headers)
+            assert r.status_code == 200, r.text
+            if r.json()["state"] in FINAL:
+                return r.json()
+            await asyncio.sleep(0.1)
+    return await asyncio.wait_for(poll(), timeout)
+
+
+async def test_render_rejects_bad_trim(api, video_jobs):
+    r = await api.post("/api/video/render", json={"assetId": VIDEO_ID, "start": 0, "end": 40}, headers=S)
+    assert r.status_code == 400
+    assert "outside" in r.json()["detail"]
+    r = await api.post("/api/video/render", json={"assetId": VIDEO_ID, "start": 5, "end": 5}, headers=S)
+    assert r.status_code == 400
+    r = await api.post("/api/video/render", json={"assetId": VIDEO_ID, "start": 1.0, "end": 1.05}, headers=S)
+    assert r.status_code == 400
+    assert "too short" in r.json()["detail"]
+
+
+async def test_render_rejects_photo_and_long_video(api, video_jobs):
+    r = await api.post("/api/video/render", json={"assetId": IMAGE_ID, "start": 0, "end": 1}, headers=S)
+    assert r.status_code == 400
+    r = await api.post("/api/video/render", json={"assetId": LONG_VIDEO_ID, "start": 0, "end": 1}, headers=S)
+    assert r.status_code == 400
+
+
+async def test_render_requires_session_header(api, video_jobs):
+    r = await api.post("/api/video/render", json={"assetId": VIDEO_ID, "start": 0, "end": 2}, headers=H)
+    assert r.status_code == 400
+
+
+async def test_render_preview_then_fetch(api, video_jobs, immich_mock, clip_shaky, tmp_path):
+    use_clip(immich_mock, clip_shaky)
+    r = await api.post("/api/video/render", headers=S, json={
+        "assetId": VIDEO_ID, "start": 0, "end": 2, "stabilize": "gentle"})
+    assert r.status_code == 200, r.text
+    job_id = r.json()["jobId"]
+    job = await wait_job(api, job_id)
+    assert job["state"] == "done", job
+
+    token = (await api.post("/api/video/token", json={"assetId": VIDEO_ID}, headers=H)).json()["token"]
+    r = await api.get(f"/api/video/media/{token}/preview/{job_id}", headers={"Range": "bytes=0-99"})
+    assert r.status_code == 206
+    assert len(r.content) == 100
+    r = await api.get(f"/api/video/media/{token}/preview/{job_id}")
+    assert r.status_code == 200
+    out = tmp_path / "fetched.mp4"
+    out.write_bytes(r.content)
+    stream = ffprobe_stream(out)
+    assert stream["codec_name"] == "h264"
+    assert stream["height"] <= 720
+
+    # a token for another key, or for another asset, doesn't reach the preview
+    other = (await api.post("/api/video/token", json={"assetId": VIDEO_ID},
+                            headers={"X-Immich-Key": "other-key"})).json()["token"]
+    assert (await api.get(f"/api/video/media/{other}/preview/{job_id}")).status_code == 404
+    immich_mock.add_asset("44444444-4444-4444-8444-444444444444", "VIDEO")
+    wrong = (await api.post("/api/video/token", json={"assetId": "44444444-4444-4444-8444-444444444444"},
+                            headers=H)).json()["token"]
+    assert (await api.get(f"/api/video/media/{wrong}/preview/{job_id}")).status_code == 404
+
+
+async def test_job_owned_by_key(api, video_jobs):
+    r = await api.post("/api/video/render", json={"assetId": VIDEO_ID, "start": 0, "end": 1}, headers=S)
+    job_id = r.json()["jobId"]
+    other = {"X-Immich-Key": "other-key", "X-Editor-Session": "session-1"}
+    assert (await api.get(f"/api/video/job/{job_id}", headers=other)).status_code == 404
+    assert (await api.delete(f"/api/video/job/{job_id}", headers=other)).status_code == 404
+    assert (await api.get("/api/video/job/nope", headers=S)).status_code == 404
+    r = await api.delete(f"/api/video/job/{job_id}", headers=S)
+    assert r.status_code == 204
+    job = await wait_job(api, job_id)
+    assert job["state"] in ("cancelled", "done")  # a quick render can finish first
+    assert not (video_jobs.jobs_dir / job_id).exists()
+
+
+async def test_save_uploads_and_stacks(api, video_jobs, immich_mock):
+    r = await api.post("/api/video/save", headers=S, json={"assetId": VIDEO_ID, "start": 0.5, "end": 2.0})
+    assert r.status_code == 200, r.text
+    job_id = r.json()["jobId"]
+    job = await wait_job(api, job_id)
+    assert job["state"] == "done", job
+    assert len(immich_mock.uploads) == 1
+    assert b'filename="MVI_0001-edited.mp4"' in immich_mock.uploads[0]["body"]
+    assert b"Content-Type: video/mp4" in immich_mock.uploads[0]["body"]
+    new_id = job["result"]["newId"]
+    assert ("PUT", "/assets/copy") in immich_mock.calls
+    assert ("POST", "/stacks") in immich_mock.calls
+    stack = [c for c in immich_mock.requests if c[1] == "/stacks"][0]
+    assert stack[2] == {"assetIds": [new_id, VIDEO_ID]}
+    assert "url" in job["result"]
+    assert job["result"]["mine"] is True
+    assert job["result"]["warnings"] == []
+    assert not (video_jobs.jobs_dir / job_id).exists()
+
+
+async def test_save_nothing_to_change(api, video_jobs):
+    r = await api.post("/api/video/save", headers=S, json={"assetId": VIDEO_ID, "start": 0, "end": 31.5})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Nothing to change"
+
+
+async def test_not_enough_space(api, video_jobs, monkeypatch):
+    import shutil
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: Usage(1, 1, 0))
+    r = await api.post("/api/video/render", headers=S, json={"assetId": VIDEO_ID, "start": 0, "end": 1})
+    job = await wait_job(api, r.json()["jobId"])
+    assert job["state"] == "failed"
+    assert job["error"] == "Not enough free space in the work folder for this video"
+    assert not any(video_jobs.originals_dir.iterdir())
+
+
+async def test_photo_straighten_still_works(api, immich_mock):
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 48), (200, 100, 50)).save(buf, "JPEG")
+    immich_mock.clip = buf.getvalue()
+    r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5}, headers=H)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["mine"] is True and body["warnings"] == []
+    assert b'filename="IMG_0001-straightened.jpg"' in immich_mock.uploads[0]["body"]
+    assert ("PUT", "/assets/copy") in immich_mock.calls
+    stack = [c for c in immich_mock.requests if c[1] == "/stacks"][0]
+    assert stack[2] == {"assetIds": [body["newId"], IMAGE_ID]}
+
+
+async def test_straighten_refuses_video(api):
+    r = await api.post("/api/straighten", json={"assetId": VIDEO_ID, "angle": 5}, headers=H)
+    assert r.status_code == 400
+    assert "videos" in r.json()["detail"]

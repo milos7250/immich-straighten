@@ -17,6 +17,7 @@ the original that the user may add to (own albums, shared albums as editor). Ste
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -24,20 +25,24 @@ import logging
 import math
 import os
 import re
+import shutil
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 import json
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
 
-from app.jobs import Tokens
+from app.jobs import Job, JobManager, Tokens, key_hash
+from app.video import Edit, VideoError, probe, render
 
 try:
     import pillow_heif
@@ -91,7 +96,21 @@ EXIF_IFD = 0x8769
 PIXEL_X = 0xA002
 PIXEL_Y = 0xA003
 
-app = FastAPI(title="immich-straighten", docs_url=None, redoc_url=None)
+jobs: JobManager | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global jobs
+    jobs = JobManager(WORK_DIR, idle_seconds=VIDEO_IDLE_SECONDS)
+    await jobs.start()
+    try:
+        yield
+    finally:
+        await jobs.stop()
+
+
+app = FastAPI(title="immich-straighten", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -123,13 +142,14 @@ def _headers(key: str | None) -> dict[str, str]:
     return {"x-api-key": key}
 
 
-async def immich(method: str, path: str, key: str | None, **kwargs) -> httpx.Response:
-    try:
-        r = await client.request(method, path, headers=_headers(key), **kwargs)
-    except httpx.HTTPError as e:
-        # Details (including the internal address) go to the log, not to the browser.
-        log.error("Could not reach Immich at %s: %r", IMMICH_URL, e)
-        raise HTTPException(502, "Could not reach Immich. The server log has the details.") from e
+def _unreachable(e: httpx.HTTPError) -> HTTPException:
+    # Details (including the internal address) go to the log, not to the browser.
+    log.error("Could not reach Immich at %s: %r", IMMICH_URL, e)
+    return HTTPException(502, "Could not reach Immich. The server log has the details.")
+
+
+def _raise_for_status(method: str, path: str, r: httpx.Response) -> None:
+    """Turn an Immich error answer into an HTTPException (the body must have been read)."""
     if r.status_code >= 400:
         status = r.status_code if r.status_code in (400, 401, 403, 404) else 502
         try:
@@ -139,6 +159,14 @@ async def immich(method: str, path: str, key: str | None, **kwargs) -> httpx.Res
         if isinstance(msg, list):
             msg = "; ".join(map(str, msg))
         raise HTTPException(status, f"Immich {method} {path} failed ({r.status_code}): {str(msg)[:300]}")
+
+
+async def immich(method: str, path: str, key: str | None, **kwargs) -> httpx.Response:
+    try:
+        r = await client.request(method, path, headers=_headers(key), **kwargs)
+    except httpx.HTTPError as e:
+        raise _unreachable(e) from e
+    _raise_for_status(method, path, r)
     return r
 
 
@@ -580,13 +608,7 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     upload = await immich(
         "POST", "/assets", key,
         files={"assetData": (filename, data, mime)},
-        data={
-            "fileCreatedAt": info["fileCreatedAt"],
-            "fileModifiedAt": info["fileModifiedAt"],
-            "filename": filename,
-            "isFavorite": str(bool(mine and info.get("isFavorite"))).lower(),
-            "visibility": info.get("visibility", "timeline") if mine else "timeline",
-        },
+        data=_upload_fields(info, filename, mine),
     )
     result = upload.json()
     new_id = result["id"]
@@ -595,7 +617,40 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s, keystone %s%s)", asset_id, new_id, size[0], size[1],
              req.angle, "custom" if crop else "auto", "yes" if keystone else "no", "" if mine else ", not owner")
 
-    # Everything below is best effort: the new photo exists now, so report problems instead of failing.
+    warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=used_fallback)
+    return _saved(mine, albums_added, new_id, size, warnings)
+
+
+def _upload_fields(info: dict, filename: str, mine: bool) -> dict:
+    return {
+        "fileCreatedAt": info["fileCreatedAt"],
+        "fileModifiedAt": info["fileModifiedAt"],
+        "filename": filename,
+        "isFavorite": str(bool(mine and info.get("isFavorite"))).lower(),
+        "visibility": info.get("visibility", "timeline") if mine else "timeline",
+    }
+
+
+def _saved(mine: bool, albums_added: list[str], new_id: str, size: tuple[int, int], warnings: list[str]) -> dict:
+    return {
+        "mine": mine,
+        "albumsAdded": albums_added,
+        "newId": new_id,
+        "url": f"{IMMICH_PUBLIC_URL}/photos/{new_id}",
+        "width": size[0],
+        "height": size[1],
+        "warnings": warnings,
+    }
+
+
+async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bool,
+                      exif_fallback: bool) -> tuple[list[str], list[str]]:
+    """Copy albums, shared links, favourite, sidecar, tags and stacking from the original
+    `info` to the uploaded copy `new_id`; for someone else's asset, add the copy to their
+    albums you may add to. With `exif_fallback` (or not `mine`), set date, location and
+    description through the API. Returns (warnings, names of albums added to)."""
+    asset_id = info["id"]
+    # Everything below is best effort: the new asset exists now, so report problems instead of failing.
     warnings: list[str] = []
 
     async def step(label: str, coro):
@@ -646,7 +701,7 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
                 log.warning("Adding to album %s failed: %s", album["id"], e.detail)
                 warnings.append(f"Adding to album “{name}”: {e.detail}")
 
-    if used_fallback or not mine:
+    if exif_fallback or not mine:
         # The full-size rendition has no EXIF, and someone else's sidecar can't be copied,
         # so set date, location and description explicitly (they may have been changed in Immich).
         exif = info.get("exifInfo") or {}
@@ -664,15 +719,7 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
             "POST", "/stacks", key, json={"assetIds": [new_id, asset_id]},
         ))
 
-    return {
-        "mine": mine,
-        "albumsAdded": albums_added,
-        "newId": new_id,
-        "url": f"{IMMICH_PUBLIC_URL}/photos/{new_id}",
-        "width": size[0],
-        "height": size[1],
-        "warnings": warnings,
-    }
+    return warnings, albums_added
 
 
 class VideoTokenRequest(BaseModel):
@@ -715,6 +762,190 @@ async def video_source(token: str, request: Request):
         upstream.aiter_raw(), status_code=upstream.status_code,
         headers={h: upstream.headers[h] for h in PROXY_HEADERS if h in upstream.headers},
         background=BackgroundTask(upstream.aclose))
+
+
+# --------------------------------------------------------------------------- video render and save jobs
+
+DOWNLOAD_CHUNK = 1 << 20
+
+
+async def download_original(key: str, asset_id: str, info: dict, dest: Path, *,
+                            on_progress=None) -> None:
+    """Download the asset's original file to `dest` (re-using it if already there).
+
+    Written to `dest.part` first and renamed, so a failed or cancelled download never
+    leaves a truncated file behind for a later job to pick up.
+    """
+    if dest.exists():
+        dest.touch()
+        return
+    size = int((info.get("exifInfo") or {}).get("fileSizeInByte") or 0)
+    if shutil.disk_usage(WORK_DIR).free < 3 * size:
+        raise HTTPException(507, "Not enough free space in the work folder for this video")
+    path = f"/assets/{asset_id}/original"
+    part = dest.with_name(dest.name + ".part")
+    try:
+        async with client.stream("GET", path, headers=_headers(key)) as r:
+            if r.status_code >= 400:
+                await r.aread()
+                _raise_for_status("GET", path, r)
+            done = 0
+            with open(part, "wb") as f:
+                async for chunk in r.aiter_bytes(DOWNLOAD_CHUNK):
+                    f.write(chunk)
+                    done += len(chunk)
+                    if on_progress and size:
+                        on_progress(min(done / size, 1.0))
+        part.rename(dest)
+    except httpx.HTTPError as e:
+        raise _unreachable(e) from e
+    finally:
+        part.unlink(missing_ok=True)
+
+
+class VideoEditRequest(BaseModel):
+    assetId: str
+    start: float = Field(ge=0, description="Seconds from the first displayed frame")
+    end: float
+    crop: CropRect | None = None
+    stabilize: Literal["off", "gentle", "normal", "strong"] = "off"
+
+
+def _check_trim(req: VideoEditRequest, duration: float) -> None:
+    if duration > MAX_VIDEO_SECONDS:
+        raise HTTPException(400, f"Videos longer than {MAX_VIDEO_SECONDS / 60:g} minutes can't be edited")
+    if req.end > duration + 0.05 or req.start >= duration:
+        raise HTTPException(400, "The trim points are outside the video")
+    if req.end - req.start < 0.1:
+        raise HTTPException(400, "The trimmed video is too short")
+
+
+def _session(value: str | None) -> str:
+    if not value or len(value) > 200:
+        raise HTTPException(400, "Missing X-Editor-Session header")
+    return value
+
+
+def _jobs() -> JobManager:
+    if jobs is None:
+        raise HTTPException(503, "The video job queue is not running")
+    return jobs
+
+
+async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session: str | None) -> dict:
+    asset_id = _check_id(req.assetId)
+    session = _session(session)
+    manager = _jobs()
+    user = (await immich("GET", "/users/me", key)).json()
+    info = (await immich("GET", f"/assets/{asset_id}", key)).json()
+    if info.get("type") != "VIDEO":
+        raise HTTPException(400, "This is not a video")
+    duration = parse_duration(info.get("duration"))
+    if duration is not None:
+        _check_trim(req, duration)
+        if (kind == "save" and req.start < 0.05 and req.end >= duration - 0.05
+                and req.crop is None and req.stabilize == "off"):
+            raise HTTPException(400, "Nothing to change")
+    elif req.end - req.start < 0.1:
+        raise HTTPException(400, "The trimmed video is too short")
+    mine = info.get("ownerId") == user["id"]
+    owner = key_hash(key)
+    crop = req.crop.as_tuple() if req.crop else None
+
+    async def work(job: Job) -> None:
+        def progress(phase: str, value: float) -> None:
+            job.phase, job.progress = phase, value
+
+        progress("downloading", 0.0)
+        src = manager.original_path(owner, asset_id)
+        await download_original(key, asset_id, info, src,
+                                on_progress=lambda v: progress("downloading", v))
+        media = await asyncio.to_thread(probe, src)
+        # Immich's duration can be missing or differ slightly from the file's own
+        _check_trim(req, media.duration)
+        edit = Edit(req.start, min(req.end, media.duration), crop, req.stabilize)
+        out = job.dir / f"{kind}.mp4"
+        result = await render(src, media, edit, out, preview=kind == "preview", work=job.dir,
+                              on_progress=progress, cancel=job.cancel)
+        job.output = out
+        if kind == "preview":
+            return
+
+        progress("uploading", 0.0)
+        stem = Path(info.get("originalFileName") or asset_id).stem
+        filename = f"{stem}{VIDEO_FILENAME_SUFFIX}.mp4"
+        with open(out, "rb") as f:
+            upload = await immich("POST", "/assets", key, files={"assetData": (filename, f, "video/mp4")},
+                                  data=_upload_fields(info, filename, mine))
+        uploaded = upload.json()
+        new_id = uploaded["id"]
+        if uploaded.get("status") == "duplicate":
+            raise HTTPException(409, f"Immich says this exact file already exists ({new_id})")
+        log.info("Uploaded video %s as %s (%dx%d, %.2f-%.2f s, crop %s, stabilize %s%s)", asset_id, new_id,
+                 result.width, result.height, edit.start, edit.end, "yes" if crop else "no", req.stabilize,
+                 "" if mine else ", not owner")
+        progress("finishing", 1.0)
+        # Container metadata is carried over by ffmpeg; only someone else's video needs Immich's values.
+        warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=not mine)
+        job.result = _saved(mine, albums_added, new_id, (result.width, result.height), warnings)
+        job.output = None
+        shutil.rmtree(job.dir, ignore_errors=True)
+
+    job = manager.submit(owner, session, kind, asset_id, work)
+    return {"jobId": job.id}
+
+
+@app.post("/api/video/render")
+async def video_render(req: VideoEditRequest, x_immich_key: str | None = Header(None),
+                       x_editor_session: str | None = Header(None)):
+    return await _video_job(req, "preview", x_immich_key, x_editor_session)
+
+
+@app.post("/api/video/save")
+async def video_save(req: VideoEditRequest, x_immich_key: str | None = Header(None),
+                     x_editor_session: str | None = Header(None)):
+    return await _video_job(req, "save", x_immich_key, x_editor_session)
+
+
+def _owner(key: str | None, session: str | None) -> tuple[JobManager, str]:
+    _session(session)
+    _headers(key)
+    return _jobs(), key_hash(key)
+
+
+@app.get("/api/video/job/{job_id}")
+async def video_job(job_id: str, x_immich_key: str | None = Header(None),
+                    x_editor_session: str | None = Header(None)):
+    manager, owner = _owner(x_immich_key, x_editor_session)
+    try:
+        return manager.get(owner, job_id).public()
+    except KeyError:
+        raise HTTPException(404, "Unknown job") from None
+
+
+@app.delete("/api/video/job/{job_id}", status_code=204)
+async def video_job_cancel(job_id: str, x_immich_key: str | None = Header(None),
+                           x_editor_session: str | None = Header(None)):
+    manager, owner = _owner(x_immich_key, x_editor_session)
+    try:
+        manager.cancel(owner, job_id)
+    except KeyError:
+        raise HTTPException(404, "Unknown job") from None
+    return Response(status_code=204)
+
+
+@app.get("/api/video/media/{token}/preview/{job_id}", include_in_schema=False)
+async def video_preview(token: str, job_id: str):
+    try:
+        key, asset_id = tokens.resolve(token)
+        job = _jobs().get(key_hash(key), job_id)
+    except KeyError:
+        raise HTTPException(404, "Unknown or expired preview") from None
+    output = job.output
+    if (job.kind != "preview" or job.state != "done" or job.asset_id != asset_id
+            or output is None or not output.is_file()):
+        raise HTTPException(404, "Unknown or expired preview")
+    return FileResponse(output, media_type="video/mp4", headers={"Cache-Control": "no-store"})
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
