@@ -94,8 +94,29 @@
   kbd { font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); background: var(--panel2);
         border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 2px 5px; min-width: 18px;
         text-align: center; }
+  /* video: the <video> element only feeds the canvas, but stays in the page so browsers keep decoding frames */
+  .vsrc { position: absolute; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+  #timeline { display: flex; align-items: center; gap: 10px; max-width: 900px; margin: 0 auto; }
+  #playBtn { min-width: 96px; justify-content: center; }   /* Play / Pause: same width, so the track doesn't shift */
+  .tl-time { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; min-width: 50px; text-align: center; }
+  #tlTrack { position: relative; flex: 1; min-width: 0; height: 36px; touch-action: none; cursor: pointer; }
+  #tlTrack .tl-bar { position: absolute; left: 0; right: 0; top: 11px; height: 14px; border-radius: 4px; background: #3a404c; }
+  #tlKeep { position: absolute; top: 11px; height: 14px; background: var(--accent); opacity: .6; }
+  .tl-out { position: absolute; top: 11px; height: 14px; background: repeating-linear-gradient(135deg, #0009 0 4px, #000c 4px 8px); }
+  .tl-handle { position: absolute; top: 4px; width: 12px; height: 28px; margin-left: -6px; border-radius: 4px;
+               background: #fff; box-shadow: 0 0 0 1px #0009; pointer-events: none; }
+  #tlHead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ffd27a; pointer-events: none; }
+  .vinfo { color: var(--muted); font-variant-numeric: tabular-nums; align-self: center; }
+  .vinfo b { color: var(--text); font-weight: 600; }
+  .seg { display: inline-flex; }
+  .seg button { border-radius: 0; margin-left: -1px; }
+  .seg button:first-child { border-radius: 8px 0 0 8px; margin-left: 0; }
+  .seg button:last-child { border-radius: 0 8px 8px 0; }
+  .seg button.on { position: relative; }
   @media (hover: none), (max-width: 640px) { .keys { display: none; } }  /* no keyboard on phones */
   @media (max-width: 640px) {
+    #timeline { gap: 6px; }
+    .tl-time { min-width: 0; font-size: 12px; }
     .dial { flex-wrap: wrap; justify-content: center; gap: 8px; }
     .angle { order: -1; width: 100%; display: flex; justify-content: center; }
     #minus1, #plus1 { display: none; }
@@ -167,7 +188,35 @@
       <div id="originalBadge" hidden>Original</div>
     </div>
     <div class="controls">
-      <div class="dial">
+      <div id="timeline" hidden>
+        <button id="playBtn" title="Play / pause (Space)">▶ Play</button>
+        <span class="tl-time" id="tlNow">0:00.0</span>
+        <div id="tlTrack" role="slider" aria-label="Timeline: drag the white handles to trim, elsewhere to seek">
+          <div class="tl-bar"></div>
+          <div id="tlKeep"></div>
+          <div class="tl-out" id="tlOutL"></div>
+          <div class="tl-out" id="tlOutR"></div>
+          <div class="tl-handle" id="tlStart"></div>
+          <div class="tl-handle" id="tlEnd"></div>
+          <div id="tlHead"></div>
+        </div>
+        <span class="tl-time" id="tlDur">0:00.0</span>
+      </div>
+      <div class="toolbar" id="videoBar" hidden>
+        <button id="setStartBtn" title="Start the clip at the playhead (I)">Set start</button>
+        <button id="setEndBtn" title="End the clip at the playhead (O)">Set end</button>
+        <span class="vinfo">Start <b id="vStart">0:00.0</b> · End <b id="vEnd">0:00.0</b> · Length <b id="vLength">0:00.0</b></span>
+        <span class="sep"></span>
+        <label>Aspect <select id="vAspect" aria-label="Crop aspect ratio"></select></label>
+        <span class="vinfo">Stabilize</span>
+        <span class="seg" id="stabSeg" title="Stabilize (S)">
+          <button data-stab="off">Off</button><button data-stab="gentle">Gentle</button><button data-stab="normal">Normal</button><button data-stab="strong">Strong</button>
+        </span>
+        <span class="sep"></span>
+        <button id="renderBtn" title="Render the stabilized result to check it (Enter)">Render preview</button>
+        <button class="primary" id="saveVideoBtn">Save as new video</button>
+      </div>
+      <div class="dial" id="dial">
         <button id="minus1" title="−1° (Shift+←)">−1°</button>
         <button id="minus01" title="−0.1° (←)">−0.1</button>
         <div class="slider-wrap">
@@ -181,7 +230,7 @@
       <div class="toolbar">
         <button id="rotL" title="Rotate 90° left ([)">⟲ 90°</button>
         <button id="rotR" title="Rotate 90° right (])">⟳ 90°</button>
-        <span class="sep"></span>
+        <span class="sep" id="turnSep"></span>
         <button id="levelBtn" title="Draw a line to level (L)">Level by line</button>
         <button id="gridBtn" class="on" title="Grid (G)">Grid</button>
         <button id="edgesBtn" class="on" title="Show the parts that get cropped (E)">Show cropped edges</button>
@@ -192,7 +241,7 @@
         <button class="primary" id="saveBtn">Save as new photo</button>
       </div>
       <div class="toolbar" id="cropBar" hidden>
-        <label>Aspect
+        <label id="aspectLabel">Aspect
           <select id="aspect">
             <option value="free">Free</option>
             <option value="orig">Original</option>
@@ -272,7 +321,14 @@
     ksDrag: null,     // index of the corner being dragged
     ksEdge: null,     // {i, x, y, start} while pulling the side from corner i to corner i + 1
     ksActive: null,   // last corner touched, for nudging with the arrow keys
+    // null for photos. For videos: {el, token, duration, fps, start, end, stabilize, preview,
+    // previewStale, showPreview}; start and end are seconds from the first displayed frame.
+    video: null,
   };
+  // Identifies this tab to the video job queue (X-Editor-Session). crypto.randomUUID only exists
+  // on https or localhost, so fall back to random bytes when the page is served over plain http.
+  const editorSession = crypto.randomUUID ? crypto.randomUUID()
+    : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
 
   // ----------------------------------------------------------------- helpers
   async function api(path, opts = {}) {
@@ -289,6 +345,7 @@
   }
   function show(view) {
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === view));
+    if (view !== 'editor' && state.video) state.video.el.pause();
     if (view === 'editor') requestAnimationFrame(draw);
   }
   function parseAssetId(text) {
@@ -304,8 +361,13 @@
   const totalAngle = () => state.quarter * 90 + state.fine;
 
   // ----------------------------------------------------------------- crop geometry
+  // Displayed size of the photo or the video frame (browsers apply a video's rotation flag already).
+  function mediaSize() {
+    if (state.video) return [state.video.el.videoWidth, state.video.el.videoHeight];
+    return [state.img.naturalWidth, state.img.naturalHeight];
+  }
   function frameDims() {
-    const iw = state.img.naturalWidth, ih = state.img.naturalHeight;
+    const [iw, ih] = mediaSize();
     return state.quarter % 2 ? [ih, iw] : [iw, ih];
   }
   const scaleRect = (r, f) => ({ x0: r.x0 * f, y0: r.y0 * f, x1: r.x1 * f, y1: r.y1 * f });
@@ -568,6 +630,7 @@
 
   // ----------------------------------------------------------------- open a photo
   async function openAsset(id) {
+    closeVideo();
     state.assetId = id;
     state.quarter = 0; state.fine = 0; state.img = null;
     state.crop = null; state.cropMode = false; state.drag = null;
@@ -587,7 +650,8 @@
       const info = await (await api('/api/asset/' + id)).json();
       $('fileName').textContent = info.fileName || '';
       document.title = 'Straighten · ' + (info.fileName || 'Immich');
-      if (info.type !== 'IMAGE') throw new Error('This is a video. Only photos can be straightened.');
+      if (info.type === 'VIDEO') return await openVideo(id, info);
+      if (info.type !== 'IMAGE') throw new Error('Only photos and videos can be edited here.');
       const blob = await (await api('/api/preview/' + id)).blob();
       const img = new Image();
       img.src = URL.createObjectURL(blob);
@@ -613,18 +677,254 @@
     }
   }
 
+  // ----------------------------------------------------------------- open a video
+  const VIDEO_ERROR = "Your browser can't play this video, or Immich has no playable version of it yet.";
+  async function openVideo(id, info) {
+    if (info.tooLong) throw new Error('This video is too long to edit here.');
+    state.level = false;
+    syncControls();
+    $('loading').textContent = 'Loading video…';
+    const { token } = await (await api('/api/video/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ assetId: id }),
+    })).json();
+    if (state.assetId !== id) return;   // another asset was opened meanwhile
+    const el = document.createElement('video');
+    el.className = 'vsrc';
+    el.muted = false;
+    el.playsInline = true;
+    el.preload = 'auto';
+    const v = { el, token, duration: 0, fps: 30, start: 0, end: 0, stabilize: 'off',
+                preview: null, previewStale: true, showPreview: false, gen: 0 };
+    const loaded = new Promise((resolve, reject) => {
+      el.addEventListener('loadedmetadata', resolve, { once: true });
+      el.addEventListener('error', () => reject(new Error(VIDEO_ERROR)), { once: true });
+    });
+    el.src = '/api/video/media/' + encodeURIComponent(token) + '/source';
+    $('stage').append(el);
+    try {
+      await loaded;
+      if (!el.videoWidth || !el.videoHeight) throw new Error(VIDEO_ERROR);
+    } catch (e) {
+      el.removeAttribute('src'); el.load(); el.remove();
+      throw e;
+    }
+    if (state.assetId !== id) { el.removeAttribute('src'); el.load(); el.remove(); return; }
+    // Immich's duration can be missing (or 0 before its metadata job ran) or differ slightly from
+    // the stream's; the server checks the trim against Immich's, so use the shorter one.
+    const d = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    v.duration = info.duration > 0 && d > 0 ? Math.min(d, info.duration) : (d || info.duration || 0);
+    v.end = v.duration;
+    state.video = v;
+    watchVideo(v);
+    $('loading').style.display = 'none';
+    $('canvas').style.visibility = 'visible';
+    $('saveVideoBtn').textContent = info.mine ? 'Save as new video' : 'Save copy to my library';
+    $('saveVideoBtn').title = info.mine ? '' : "This video belongs to someone else. The edited copy goes to your own library; " +
+      "theirs is left as it is, and nothing is stacked or added to their albums.";
+    if (!info.mine) $('fileName').textContent += '  (shared with you)';
+    syncControls();
+    draw();
+  }
+  function closeVideo() {
+    const v = state.video;
+    if (!v) return;
+    state.video = null;
+    v.gen++;
+    v.el.pause();
+    v.el.removeAttribute('src');
+    v.el.load();
+    v.el.remove();
+  }
+  function watchVideo(v) {
+    const el = v.el;
+    const live = () => state.video === v;
+    // Redraw on every new frame while playing; `gen` stops callbacks left over from before a pause.
+    const frames = () => {
+      const gen = ++v.gen;
+      const next = () => el.requestVideoFrameCallback ? el.requestVideoFrameCallback(tick) : requestAnimationFrame(tick);
+      const tick = () => {
+        if (!live() || gen !== v.gen) return;
+        onVideoTime();
+        if (!el.paused) next();
+      };
+      next();
+    };
+    el.addEventListener('play', () => { if (live()) { frames(); syncVideo(); } });
+    el.addEventListener('pause', () => { if (live()) { v.gen++; syncVideo(); draw(); } });
+    el.addEventListener('seeked', () => { if (live()) { updateTimeline(); draw(); } });
+    el.addEventListener('loadeddata', () => { if (live()) draw(); });
+    el.addEventListener('timeupdate', () => { if (live()) onVideoTime(); });   // backstop, ~4 per second
+    el.addEventListener('ended', () => {
+      if (!live()) return;
+      el.currentTime = v.start;
+      el.play().catch(() => {});
+    });
+    el.addEventListener('error', () => {
+      if (!live()) return;
+      $('loading').style.display = 'block';
+      $('loading').textContent = VIDEO_ERROR;
+      $('canvas').style.visibility = 'hidden';
+    });
+  }
+  // While playing, loop between the trim points.
+  function onVideoTime() {
+    const v = state.video;
+    if (!v.el.paused && v.el.currentTime >= v.end) v.el.currentTime = v.start;
+    updateTimeline();
+    draw();
+  }
+
+  // The request body for rendering or saving the video.
+  function videoEdit() {
+    const v = state.video, ms = (t) => Math.round(t * 1000) / 1000;
+    const body = { assetId: state.assetId, start: ms(v.start), end: ms(v.end), stabilize: v.stabilize };
+    if (state.crop) body.crop = state.crop;
+    return body;
+  }
+  // Any change to trim, crop or stabilization makes a rendered preview out of date.
+  function markVideoChanged() {
+    const v = state.video;
+    if (!v) return;
+    v.previewStale = true;
+    v.showPreview = false;
+    syncVideo();
+  }
+  function videoChanged() {
+    const v = state.video;
+    return v.start > 0.05 || v.end < v.duration - 0.05 || !!state.crop || v.stabilize !== 'off';
+  }
+
+  function fmtTime(t) {
+    const d = Math.max(0, Math.round(t * 10));   // tenths
+    const m = Math.floor(d / 600), s = (d % 600) / 10;
+    return m + ':' + s.toFixed(1).padStart(4, '0');
+  }
+  function updateTimeline() {
+    const v = state.video;
+    if (!v || !v.duration) return;
+    const pct = (t) => clamp(t / v.duration, 0, 1) * 100 + '%';
+    const s = pct(v.start), e = pct(v.end);
+    $('tlOutL').style.left = '0'; $('tlOutL').style.width = s;
+    $('tlOutR').style.left = e; $('tlOutR').style.right = '0';
+    $('tlKeep').style.left = s; $('tlKeep').style.width = clamp((v.end - v.start) / v.duration, 0, 1) * 100 + '%';
+    $('tlStart').style.left = s; $('tlEnd').style.left = e;
+    $('tlHead').style.left = pct(v.el.currentTime);
+    $('tlNow').textContent = fmtTime(v.el.currentTime);
+    $('tlDur').textContent = fmtTime(v.duration);
+    $('vStart').textContent = fmtTime(v.start);
+    $('vEnd').textContent = fmtTime(v.end);
+    $('vLength').textContent = fmtTime(v.end - v.start);
+    $('tlTrack').setAttribute('aria-valuetext', fmtTime(v.el.currentTime));
+  }
+  // Video-only controls: labels, stabilization choice, play, render and save buttons.
+  function syncVideo() {
+    const v = state.video;
+    if (!v) return;
+    $('playBtn').textContent = v.el.paused ? '▶ Play' : '❚❚ Pause';
+    $('stabSeg').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.stab === v.stabilize));
+    $('renderBtn').hidden = v.stabilize === 'off';
+    $('renderBtn').disabled = !v.previewStale;
+    $('saveVideoBtn').disabled = !videoChanged() || (v.stabilize !== 'off' && (!v.preview || v.previewStale));
+    updateTimeline();
+  }
+
+  const MIN_CLIP = 0.1;   // seconds between start and end
+  function setStart(t) {
+    const v = state.video, s = clamp(t, 0, Math.max(0, v.end - MIN_CLIP));
+    if (s === v.start) return;
+    v.start = s;
+    markVideoChanged();
+  }
+  function setEnd(t) {
+    const v = state.video, e = clamp(t, Math.min(v.duration, v.start + MIN_CLIP), v.duration);
+    if (e === v.end) return;
+    v.end = e;
+    markVideoChanged();
+  }
+  function togglePlay() {
+    const el = state.video.el, v = state.video;
+    if (el.paused) {
+      if (el.currentTime < v.start || el.currentTime >= v.end - 0.01) el.currentTime = v.start;
+      el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  }
+  function stepVideo(dt) {
+    const v = state.video;
+    v.el.pause();
+    v.el.currentTime = clamp(v.el.currentTime + dt, 0, v.duration);
+    updateTimeline();
+  }
+  const STABILIZE = ['off', 'gentle', 'normal', 'strong'];
+  function setStabilize(s) {
+    if (!state.video || state.video.stabilize === s) return;
+    state.video.stabilize = s;
+    markVideoChanged();
+    renderKeys();
+  }
+  $('playBtn').onclick = () => { if (state.video) togglePlay(); };
+  $('setStartBtn').onclick = () => { if (state.video) setStart(state.video.el.currentTime); };
+  $('setEndBtn').onclick = () => { if (state.video) setEnd(state.video.el.currentTime); };
+  $('stabSeg').querySelectorAll('button').forEach((b) => { b.onclick = () => setStabilize(b.dataset.stab); });
+  // Task 8 gives these two their behaviour (render / save jobs with progress).
+  $('renderBtn').onclick = () => {};
+  $('saveVideoBtn').onclick = () => {};
+
+  // Timeline: drag a white handle to trim, anywhere else to seek (mouse, pen or touch).
+  let tlDrag = null;   // {what: 'start' | 'end' | 'seek', playing}
+  function tlTime(e) {
+    const r = $('tlTrack').getBoundingClientRect();
+    return clamp((e.clientX - r.left) / r.width, 0, 1) * state.video.duration;
+  }
+  function tlMove(e) {
+    const v = state.video, t = tlTime(e);
+    if (tlDrag.what === 'start') { setStart(t); v.el.currentTime = v.start; }
+    else if (tlDrag.what === 'end') { setEnd(t); v.el.currentTime = v.end; }
+    else v.el.currentTime = t;
+    updateTimeline();
+  }
+  $('tlTrack').addEventListener('pointerdown', (e) => {
+    const v = state.video;
+    if (!v || !v.duration || e.button > 0) return;
+    const r = $('tlTrack').getBoundingClientRect(), x = e.clientX - r.left;
+    const xs = v.start / v.duration * r.width, xe = v.end / v.duration * r.width;
+    const tol = e.pointerType === 'touch' ? 22 : 10, ds = Math.abs(x - xs), de = Math.abs(x - xe);
+    let what = 'seek';
+    // when the handles overlap, the side of the pointer decides
+    if (Math.min(ds, de) <= tol) what = ds < de || (ds === de && x < xs) ? 'start' : 'end';
+    $('tlTrack').setPointerCapture(e.pointerId);
+    tlDrag = { what, playing: !v.el.paused };
+    v.el.pause();
+    tlMove(e);
+    e.preventDefault();
+  });
+  $('tlTrack').addEventListener('pointermove', (e) => { if (tlDrag && state.video) tlMove(e); });
+  const tlEnd = () => {
+    if (!tlDrag) return;
+    const d = tlDrag;
+    tlDrag = null;
+    if (!state.video) return;
+    if (d.what !== 'seek' && d.playing) state.video.el.currentTime = state.video.start;
+    if (d.playing) togglePlay();
+  };
+  $('tlTrack').addEventListener('pointerup', tlEnd);
+  $('tlTrack').addEventListener('pointercancel', tlEnd);
+
   // ----------------------------------------------------------------- drawing
   const canvas = $('canvas');
   const ctx = canvas.getContext('2d');
   let layout = null;
 
   function draw() {
-    const img = state.img;
+    const img = state.video ? state.video.el : state.img;   // anything drawImage takes
     if (!img || !$('editor').classList.contains('active')) return;
     const stage = $('stage');
     const pad = 32;
     const availW = Math.max(50, stage.clientWidth - pad), availH = Math.max(50, stage.clientHeight - pad);
-    const iw = img.naturalWidth, ih = img.naturalHeight;
+    const [iw, ih] = mediaSize();
     const odd = !state.original && state.quarter % 2 === 1;
     const fw = odd ? ih : iw, fh = odd ? iw : ih;           // frame after quarter turns
     const k = Math.min(availW / fw, availH / fh);
@@ -868,13 +1168,27 @@
     $('ksPreview').classList.toggle('on', state.ksPreview);
     $('ksPreview').textContent = state.ksPreview ? 'Edit corners' : 'Show result';
     if (ks) $('ksAspect').value = state.keystone.aspect;
+    // video mode: no tilt, turns, levelling or perspective; trim, aspect and stabilization instead
+    const vid = !!state.video;
+    for (const id of ['dial', 'rotL', 'rotR', 'turnSep', 'levelBtn', 'ksBtn', 'saveBtn', 'aspectLabel']) $(id).hidden = vid;
+    $('timeline').hidden = !vid;
+    $('videoBar').hidden = !vid;
+    $('vAspect').value = state.aspect;
+    syncVideo();
     renderKeys();
   }
 
   // Shortcuts for the current mode, shown under the controls.
   function renderKeys() {
     let list;
-    if (state.keystone && state.ksPreview) {
+    if (state.video) {
+      list = [[['Space'], 'play / pause'], [['←', '→'], '±1 frame'], [['Shift', '←', '→'], '±1 s'],
+              [['I'], 'set start'], [['O'], 'set end'], [['C'], state.cropMode ? 'finish crop' : 'crop'],
+              [['S'], 'stabilize'], [['G'], 'grid'], [['E'], 'cropped edges'], [['R'], 'reset']];
+      if (state.video.stabilize !== 'off') list.push([['Enter'], 'render preview']);
+      if (state.cropMode) list.push([['Esc'], 'finish crop']);
+      list.push([['\\'], 'hold to see uncropped']);
+    } else if (state.keystone && state.ksPreview) {
       list = [[['P', 'Esc'], 'edit corners'], [['[', ']'], 'turn 90°'], [['G'], 'grid'],
               [['K'], 'remove perspective'], [['R'], 'reset']];
     } else if (state.keystone) {
@@ -886,7 +1200,7 @@
               [['K'], 'perspective'], [['G'], 'grid'], [['E'], 'cropped edges'], [['R'], 'reset']];
       if (state.level || state.cropMode) list.push([['Esc'], state.level ? 'stop levelling' : 'finish crop']);
     }
-    list.push([['O'], 'hold to see original']);
+    if (!state.video) list.push([['O'], 'hold to see original']);
     const box = $('keys');
     box.replaceChildren(...list.map(([keys, label]) => {
       const item = document.createElement('span');
@@ -928,10 +1242,26 @@
   $('levelBtn').onclick = () => { state.level = !state.level; if (state.level) state.cropMode = false; syncControls(); draw(); };
   $('cropBtn').onclick = () => { state.cropMode = !state.cropMode; if (state.cropMode) state.level = false; syncControls(); draw(); };
   $('cropDone').onclick = () => { state.cropMode = false; syncControls(); draw(); };
-  $('aspect').onchange = (e) => { state.aspect = e.target.value; state.aspectSwap = false; if (state.img) applyAspect(); syncControls(); draw(); };
-  $('aspectSwap').onclick = () => { state.aspectSwap = !state.aspectSwap; applyAspect(); draw(); };
-  $('cropReset').onclick = () => { applyAspect(); draw(); };
+  function setAspect(value) {
+    state.aspect = value; state.aspectSwap = false;
+    if (state.img || state.video) applyAspect();
+    markVideoChanged();
+    syncControls(); draw();
+  }
+  $('aspect').onchange = (e) => setAspect(e.target.value);
+  // videos show the aspect choice in their own bar, with the same options
+  $('vAspect').replaceChildren(...[...$('aspect').options].map((o) => o.cloneNode(true)));
+  $('vAspect').onchange = (e) => setAspect(e.target.value);
+  $('aspectSwap').onclick = () => { state.aspectSwap = !state.aspectSwap; applyAspect(); markVideoChanged(); draw(); };
+  $('cropReset').onclick = () => { applyAspect(); markVideoChanged(); draw(); };
   $('resetBtn').onclick = () => {
+    if (state.video) {   // full length, no crop, no stabilization
+      const v = state.video;
+      v.start = 0; v.end = v.duration; v.stabilize = 'off';
+      state.crop = null; state.aspect = 'free'; state.aspectSwap = false;
+      markVideoChanged(); syncControls(); draw();
+      return;
+    }
     state.quarter = 0; state.crop = null; state.aspect = 'free'; state.aspectSwap = false;
     state.keystone = null; state.ksPreview = false; state.ksActive = null;
     setFine(0);
@@ -1054,6 +1384,7 @@
       e.preventDefault();
       return;
     }
+    if (state.video) { if (e.button <= 0) togglePlay(); return; }   // click the video to play or pause
     if (!state.level) return;
     canvas.setPointerCapture(e.pointerId);
     const p = pos(e);
@@ -1099,12 +1430,19 @@
     draw();
   });
   canvas.addEventListener('pointercancel', () => {
+    if (state.drag && state.video) markVideoChanged();   // the crop may have moved before the cancel
     state.drag = null; state.ksDrag = null; state.ksEdge = null; state.line = null; draw();
   });
   canvas.addEventListener('pointerup', () => {
     if (state.ksEdge) { state.ksEdge = null; draw(); return; }
     if (state.ksDrag !== null) { state.ksDrag = null; draw(); return; }
-    if (state.drag) { state.drag = null; draw(); return; }
+    if (state.drag) {
+      const start = state.drag.start;
+      state.drag = null;
+      if (state.video && ['x0', 'y0', 'x1', 'y1'].some((k) => state.crop[k] !== start[k])) markVideoChanged();
+      draw();
+      return;
+    }
     const L = state.line;
     state.line = null;
     if (!L) return;
@@ -1120,7 +1458,8 @@
   });
 
   // Hold O (or \, as in Lightroom) to compare with the original; releasing it brings the edit back.
-  const isOriginalKey = (e) => e.key === 'o' || e.key === 'O' || e.key === '\\';
+  // For videos O sets the end point, so only \ works there (and shows the uncropped source).
+  const isOriginalKey = (e) => e.key === '\\' || (!state.video && (e.key === 'o' || e.key === 'O'));
   function setOriginal(on) {
     if (state.original === on) return;
     state.original = on;
@@ -1135,11 +1474,32 @@
     if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
     if (e.target.tagName === 'SELECT') return;
     if (isOriginalKey(e)) {
-      if (state.img) setOriginal(true);
+      if (state.img || state.video) setOriginal(true);
       e.preventDefault();
       return;
     }
     if (state.original) return;   // don't edit what you can't see
+    if (state.video) {
+      const v = state.video;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;   // leave browser shortcuts (reload, save, …) alone
+      switch (e.key) {
+        case ' ': togglePlay(); break;
+        case 'ArrowLeft': stepVideo(e.shiftKey ? -1 : -1 / v.fps); break;
+        case 'ArrowRight': stepVideo(e.shiftKey ? 1 : 1 / v.fps); break;
+        case 'i': case 'I': setStart(v.el.currentTime); break;
+        case 'o': case 'O': setEnd(v.el.currentTime); break;
+        case 'c': case 'C': $('cropBtn').click(); break;
+        case 's': case 'S': setStabilize(STABILIZE[(STABILIZE.indexOf(v.stabilize) + 1) % STABILIZE.length]); break;
+        case 'Enter': if (!$('renderBtn').hidden && !$('renderBtn').disabled) $('renderBtn').click(); break;
+        case 'g': case 'G': $('gridBtn').click(); break;
+        case 'e': case 'E': $('edgesBtn').click(); break;
+        case 'r': case 'R': $('resetBtn').click(); break;
+        case 'Escape': if (state.cropMode) $('cropDone').click(); break;
+        default: return;
+      }
+      e.preventDefault();   // also stops Space / Enter from pressing a focused button
+      return;
+    }
     const step = e.shiftKey ? 1 : 0.1;
     if (state.keystone && state.ksActive !== null && !state.ksPreview && e.key.startsWith('Arrow') && layout) {
       const q = state.keystone.points[state.ksActive], n = e.shiftKey ? 10 : 1;   // CSS px
