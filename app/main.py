@@ -31,10 +31,13 @@ import json
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
+
+from app.jobs import Tokens
 
 try:
     import pillow_heif
@@ -54,6 +57,13 @@ STRAIGHTEN_PUBLIC_URL = os.environ.get("STRAIGHTEN_PUBLIC_URL", "").rstrip("/")
 HOTKEY = os.environ.get("HOTKEY", "Shift+E")
 JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "95"))
 FILENAME_SUFFIX = os.environ.get("FILENAME_SUFFIX", "-straightened")
+WORK_DIR = Path(os.environ.get("WORK_DIR", "/work"))
+MAX_VIDEO_SECONDS = float(os.environ.get("MAX_VIDEO_SECONDS", "600"))
+VIDEO_PREVIEW_HEIGHT = int(os.environ.get("VIDEO_PREVIEW_HEIGHT", "720"))
+VIDEO_CRF = int(os.environ.get("VIDEO_CRF", "18"))
+VIDEO_HDR_CRF = int(os.environ.get("VIDEO_HDR_CRF", "20"))
+VIDEO_FILENAME_SUFFIX = os.environ.get("VIDEO_FILENAME_SUFFIX", "-edited")
+VIDEO_IDLE_SECONDS = float(os.environ.get("VIDEO_IDLE_SECONDS", "1800"))
 Image.MAX_IMAGE_PIXELS = int(os.environ.get("MAX_IMAGE_PIXELS", "400000000"))
 
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -69,6 +79,7 @@ PAGE_CSP = "; ".join([
     f"script-src 'sha256-{_script_hash}'",   # only the page's own script
     "style-src 'unsafe-inline'",             # its <style> block and style="" attributes
     "img-src 'self' blob:",                  # the preview is shown from a blob: URL
+    "media-src 'self' blob:",                # video playback through this server's proxy
     "connect-src 'self'",                    # fetch() to this server only
     "frame-ancestors 'none'",                # can't be framed by other sites (clickjacking)
     "base-uri 'none'",
@@ -94,6 +105,7 @@ async def security_headers(request: Request, call_next):
     return response
 
 client = httpx.AsyncClient(base_url=f"{IMMICH_URL}/api", timeout=httpx.Timeout(300, connect=10))
+tokens = Tokens()
 
 
 # --------------------------------------------------------------------------- Immich helpers
@@ -424,13 +436,35 @@ async def me(x_immich_key: str | None = Header(None)):
     return {"id": user["id"], "name": user.get("name"), "email": user.get("email")}
 
 
+def parse_duration(value) -> float | None:
+    """Immich's "H:MM:SS.ffffff" duration string in seconds; None if missing or unparseable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = [float(p) for p in value.strip().split(":")]
+    except ValueError:
+        return None
+    if not 1 <= len(parts) <= 3 or any(not math.isfinite(p) or p < 0 for p in parts):
+        return None
+    seconds = 0.0
+    for p in parts:
+        seconds = seconds * 60 + p
+    return seconds
+
+
 @app.get("/api/asset/{asset_id}")
 async def asset_info(asset_id: str, x_immich_key: str | None = Header(None)):
     _check_id(asset_id)
     user = (await immich("GET", "/users/me", x_immich_key)).json()
     info = (await immich("GET", f"/assets/{asset_id}", x_immich_key)).json()
     exif = info.get("exifInfo") or {}
+    extra: dict = {}
+    if info.get("type") == "VIDEO":
+        duration = parse_duration(info.get("duration"))
+        extra = {"duration": duration,
+                 "tooLong": duration is not None and duration > MAX_VIDEO_SECONDS}
     return {
+        **extra,
         "id": info["id"],
         "fileName": info.get("originalFileName"),
         "type": info.get("type"),
@@ -639,6 +673,48 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
         "height": size[1],
         "warnings": warnings,
     }
+
+
+class VideoTokenRequest(BaseModel):
+    assetId: str
+
+
+@app.post("/api/video/token")
+async def video_token(req: VideoTokenRequest, x_immich_key: str | None = Header(None)):
+    asset_id = _check_id(req.assetId)
+    info = (await immich("GET", f"/assets/{asset_id}", x_immich_key)).json()
+    if info.get("type") != "VIDEO":
+        raise HTTPException(400, "This is not a video")
+    return {"token": tokens.issue(x_immich_key, asset_id)}
+
+
+PROXY_HEADERS = ("content-type", "content-length", "content-range", "accept-ranges")
+
+
+@app.get("/api/video/media/{token}/source", include_in_schema=False)
+async def video_source(token: str, request: Request):
+    try:
+        key, asset_id = tokens.resolve(token)
+    except KeyError:
+        raise HTTPException(404, "Unknown or expired video link") from None
+    headers = _headers(key)
+    if "range" in request.headers:
+        headers["range"] = request.headers["range"]
+    try:
+        upstream = await client.send(
+            client.build_request("GET", f"/assets/{asset_id}/video/playback", headers=headers),
+            stream=True)
+    except httpx.HTTPError as e:
+        log.error("Could not reach Immich at %s: %r", IMMICH_URL, e)
+        raise HTTPException(502, "Could not reach Immich. The server log has the details.") from e
+    if upstream.status_code not in (200, 206):
+        await upstream.aclose()
+        status = upstream.status_code if upstream.status_code in (400, 401, 403, 404, 416) else 502
+        raise HTTPException(status, "Immich could not provide the video")
+    return StreamingResponse(
+        upstream.aiter_raw(), status_code=upstream.status_code,
+        headers={h: upstream.headers[h] for h in PROXY_HEADERS if h in upstream.headers},
+        background=BackgroundTask(upstream.aclose))
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
