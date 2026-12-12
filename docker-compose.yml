@@ -14,9 +14,11 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 100
+    # ffmpeg and the x264/x265 encoders start many threads, and this limit counts threads.
+    pids_limit: 512
     # Big photos need room: decoding, rotating and re-encoding a 50 MP photo takes about 1 GB.
-    # Raise this if saving very large photos fails with the container being restarted.
+    # Rendering 4K video takes about as much. Raise this if saving very large photos or 4K videos
+    # fails with the container being restarted.
     mem_limit: 3g
     environment:
       IMMICH_URL: http://immich_server:2283                   # CHANGE ME: Immich, as reached from this container
@@ -24,6 +26,15 @@ services:
       STRAIGHTEN_PUBLIC_URL: https://straighten.example.com   # CHANGE ME: this app in your browser (used by the hotkey)
       # HOTKEY: Shift+E
       # JPEG_QUALITY: "95"
+      # MAX_VIDEO_SECONDS: "600"
+      # VIDEO_PREVIEW_HEIGHT: "720"
+      # VIDEO_CRF: "18"
+      # VIDEO_HDR_CRF: "20"
+      # VIDEO_FILENAME_SUFFIX: "-edited"
+      # VIDEO_IDLE_SECONDS: "1800"
+      # WORK_DIR: /work
+    volumes:
+      - work:/work
     networks:
       - immich
       # - proxy            # uncomment if your reverse proxy is on its own network (see below)
@@ -48,6 +59,11 @@ services:
       - traefik.http.routers.immich-straighten-hotkey.service=immich-straighten
       # - traefik.http.routers.immich-straighten-hotkey.entrypoints=websecure          # same as above
       # - traefik.http.routers.immich-straighten-hotkey.tls.certresolver=letsencrypt   # same as above
+
+# Work files for video: downloaded originals and renders, cleaned up automatically.
+# Needs a few GB free while a video is being edited.
+volumes:
+  work: {}
 
 networks:
   immich:

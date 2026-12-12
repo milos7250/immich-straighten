@@ -1,6 +1,6 @@
 # immich-straighten
 
-A small web editor for [Immich](https://immich.app) photos. It can straighten a photo by any angle, crop it, and fix perspective so a document shot at an angle becomes a rectangle, all with a live preview.
+A small web editor for [Immich](https://immich.app) photos and videos. It can straighten a photo by any angle, crop it, and fix perspective so a document shot at an angle becomes a rectangle, all with a live preview. It can also trim, crop and stabilize videos.
 
 > [!WARNING]
 > **Disclaimer:** this project was written almost entirely by Claude, Anthropic's AI coding assistant, under one person's direction. It has been tested only by that one person, on their own Immich server (v3.4). Expect rough edges, read the code before you trust it with your library, and keep backups. Originals are never modified, but the edited copies, album changes and stacks are real changes to your Immich library. Bug reports and fixes are welcome.
@@ -34,6 +34,23 @@ You can also edit photos that someone else shared with you, through partner shar
   - This replaces the angle and crop, since the corners already decide both. The 90° buttons still work.
 - **Compare with the original:** hold `O` (or `\`) to see the photo as it is in Immich, with no rotation, crop or perspective. Let go to get your edit back.
 - **Keyboard:** the shortcuts for the current mode are listed under the controls.
+- **Videos:** open a video to trim, crop and stabilize it; see Videos below.
+
+## Videos
+
+Open a video the same way as a photo. The original is never changed, and the edited video is saved as a new one.
+
+- **Trim:** pick a start and an end.
+- **Crop:** the same crop box and aspect ratios as for photos. Trim and crop show live in the editor.
+- **Stabilize:** Off, Gentle, Normal or Strong. Stronger settings smooth more shake, and zoom in a little more to hide the moving edges.
+- **Preview:** stabilization is previewed by rendering the clip at 720p on the server. This takes a while, with a progress bar. Preview of an HDR video looks dimmer than the saved file.
+- **Save:** renders the full-quality video again and uploads it. This can take a few minutes for 4K or HDR clips. You can close the tab once a save has started.
+- **Result:** a new `<name>-edited.mp4`, with the original's date and place, in the same albums, and the original stacked under it. The audio stays in step with the trim.
+- **Quality:** normal videos become H.264 MP4. HDR videos stay HDR, as 10-bit HEVC.
+- **HDR and stabilization:** the stabilizer works at 8-bit, so a stabilized HDR video can show slight banding. HDR videos that aren't stabilized keep their full 10-bit quality.
+- **Length:** videos longer than `MAX_VIDEO_SECONDS` (10 minutes by default) are refused. They are also refused when the work volume is too full.
+
+Videos need the `work` volume from `docker-compose.yml`, where originals and renders are kept while you edit. They are deleted automatically.
 
 ## Requirements
 
@@ -41,6 +58,8 @@ You can also edit photos that someone else shared with you, through partner shar
 - **Docker with Compose**, on the same host as Immich, so this container can join Immich's Docker network and reach it directly.
 - **An HTTPS address for the editor**, from a reverse proxy such as Traefik, Caddy or nginx. Each request carries the user's Immich API key, so don't serve it over plain HTTP outside a trusted home network.
 - **About 1 GB of free RAM per save** of a 50-megapixel photo. The compose file limits the container to 3 GB.
+- **Disk space for videos:** a few GB free for the `work` volume. A 30-second 4K clip is about 400 MB, and the service keeps a few copies of it while you edit.
+- **A reasonably fast CPU for videos:** stabilizing and encoding run on the CPU. A 4K or HDR save can take several minutes, and a preview of a long clip takes a while too.
 - **For RAW files:** Immich's *Generate full-size image* setting must be on (Administration → Settings → Image Settings), because this service edits Immich's full-size JPEG of a RAW photo.
 - **For the optional Immich hotkey:** Traefik with the `rewritebody` plugin. Everything else works with any reverse proxy.
 
@@ -147,7 +166,7 @@ With a prebuilt image, build and copy it again as in step 3, then recreate the c
 
 - **Stores nothing:** the server keeps no data and no keys. Every Immich call uses the user's own API key, so Immich enforces what each person may see and change.
 - **Page lockdown:** a Content-Security-Policy lets only the page's own script run, and the page can't be embedded in other sites. Names and messages from Immich are always shown as text.
-- **Container limits:** the container runs as an unprivileged user, with a read-only filesystem, no Linux capabilities, a process limit and a memory limit. This matters because it decodes photos that other people may have uploaded.
+- **Container limits:** the container runs as an unprivileged user, with a read-only filesystem, no Linux capabilities, a process limit and a memory limit. Video work files go only to the `work` volume. This matters because it decodes photos that other people may have uploaded.
 - **Hotkey:** the optional hotkey trusts this container with your Immich pages; see its warning above.
 
 ## Limitations
@@ -157,7 +176,7 @@ With a prebuilt image, build and copy it again as in step 3, then recreate the c
 - **Already-edited photos:** photos with Immich edits (crop, 90° turns, mirror) are edited from the edited version, so what you see is what you get.
 - **Live/motion photos** become still photos. For your own photos, the original with its motion part stays in the stack.
 - **RAW files** are edited from Immich's full-size JPEG rendition (see Requirements).
-- **Videos** aren't supported.
+- **Videos:** no rotation, perspective or level-by-line. One video render at a time.
 - **Shared albums with downloads turned off:** the full-resolution original can't be fetched, so saving fails. The preview still works.
 
 ## Settings
@@ -173,4 +192,11 @@ Environment variables for the container:
 | `JPEG_QUALITY` | `95` | Quality of the saved JPEG |
 | `FILENAME_SUFFIX` | `-straightened` | Added to the original file name |
 | `MAX_IMAGE_PIXELS` | `400000000` | Largest photo (in pixels) the service will open |
+| `WORK_DIR` | `/work` | Where video work files go (the `work` volume) |
+| `MAX_VIDEO_SECONDS` | `600` | Longest video (in seconds) the service will open |
+| `VIDEO_PREVIEW_HEIGHT` | `720` | Height of the stabilization preview |
+| `VIDEO_CRF` | `18` | Quality of saved H.264 videos (lower is better and bigger) |
+| `VIDEO_HDR_CRF` | `20` | Quality of saved HDR (HEVC) videos |
+| `VIDEO_FILENAME_SUFFIX` | `-edited` | Added to the original video's file name |
+| `VIDEO_IDLE_SECONDS` | `1800` | Video work files are deleted after this many seconds without use |
 | `LOG_LEVEL` | `INFO` | Python log level |
