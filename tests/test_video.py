@@ -144,3 +144,56 @@ async def test_render_cancel(clip_shaky, tmp_path):
 ])
 def test_parse_duration(value, expected):
     assert parse_duration(value) == expected
+
+
+def _use_encoders(monkeypatch, sdr, hdr):
+    monkeypatch.setattr(video, "encoders", lambda: {"sdr": sdr, "hdr": hdr})
+
+
+SDR = MediaInfo(1920, 1080, 3.0, 30.0, True, False, None, None, None, 0)
+HDR = MediaInfo(1920, 1080, 3.0, 30.0, True, True, "bt2020", "arib-std-b67", "bt2020nc", 0)
+
+
+def test_encoder_cpu_default(monkeypatch):
+    _use_encoders(monkeypatch, "libx264", "libx265")
+    assert video._encoder(SDR, preview=False)[:2] == ["-c:v", "libx264"]
+    assert video._encoder(HDR, preview=False)[:2] == ["-c:v", "libx265"]
+
+
+def test_encoder_nvenc_h264_only(monkeypatch):
+    # a Maxwell GPU such as the GTX 860M: H.264 on the GPU, 10-bit HEVC on the CPU
+    _use_encoders(monkeypatch, "h264_nvenc", "libx265")
+    assert video._encoder(SDR, preview=False)[:2] == ["-c:v", "h264_nvenc"]
+    assert video._encoder(HDR, preview=True)[:2] == ["-c:v", "h264_nvenc"]
+    assert video._encoder(HDR, preview=False)[:2] == ["-c:v", "libx265"]
+    assert video._encoder(SDR, preview=False, gpu=False)[:2] == ["-c:v", "libx264"]
+
+
+def test_encoder_nvenc_hevc_keeps_hdr_tags(monkeypatch):
+    _use_encoders(monkeypatch, "h264_nvenc", "hevc_nvenc")
+    args = video._encoder(HDR, preview=False)
+    assert args[:2] == ["-c:v", "hevc_nvenc"] and "p010le" in args
+    assert args[args.index("-color_trc") + 1] == "arib-std-b67"
+
+
+def test_encoders_fall_back_to_cpu_without_gpu(monkeypatch):
+    video.encoders.cache_clear()
+    monkeypatch.setattr(video, "ENCODER", "nvenc")
+    monkeypatch.setattr(video, "_nvenc_works", lambda codec, pix_fmt: codec == "h264_nvenc")
+    try:
+        assert video.encoders() == {"sdr": "h264_nvenc", "hdr": "libx265"}
+    finally:
+        video.encoders.cache_clear()
+
+
+async def test_render_falls_back_to_cpu_when_gpu_encode_fails(monkeypatch, clip_sdr, tmp_path):
+    # this machine has no NVIDIA GPU, so h264_nvenc fails and the CPU must take over
+    _use_encoders(monkeypatch, "h264_nvenc", "libx265")
+    out = tmp_path / "o.mp4"
+    r = await render(clip_sdr, probe(clip_sdr), Edit(0, 1, None, "off"), out,
+                     preview=False, work=tmp_path, on_progress=lambda *a: None)
+    assert ffprobe_stream(out)["codec_name"] == "h264" and abs(r.duration - 1) < 0.1
+
+
+def test_nvenc_check_fails_cleanly_without_gpu():
+    assert video._nvenc_works("h264_nvenc", "yuv420p") is False

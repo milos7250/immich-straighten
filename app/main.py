@@ -42,7 +42,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field, model_validator
 
 from app.jobs import Job, JobManager, Tokens, key_hash
-from app.video import Edit, VideoError, probe, render
+from app.video import Edit, VideoError, encoders, probe, render
 
 try:
     import pillow_heif
@@ -108,6 +108,8 @@ async def lifespan(_app: FastAPI):
         log.error("Video editing disabled: work folder %s is not writable (%s). "
                   "Mount a writable volume there, see the README.", WORK_DIR, e.strerror or e)
         manager = None
+    if manager is not None:
+        await asyncio.to_thread(encoders)  # check the GPU once, and log what is used
     jobs = manager
     try:
         yield

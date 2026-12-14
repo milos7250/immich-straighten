@@ -3,7 +3,9 @@
 import asyncio
 import collections
 import contextlib
+import functools
 import json
+import logging
 import os
 import subprocess
 from collections.abc import Callable
@@ -16,6 +18,11 @@ HDR_TRANSFERS = ("arib-std-b67", "smpte2084")
 PREVIEW_HEIGHT = int(os.environ.get("VIDEO_PREVIEW_HEIGHT", "720"))
 CRF = int(os.environ.get("VIDEO_CRF", "18"))
 HDR_CRF = int(os.environ.get("VIDEO_HDR_CRF", "20"))
+# "cpu" (x264/x265) or "nvenc" (an NVIDIA GPU, falling back to the CPU for what it can't encode)
+ENCODER = os.environ.get("VIDEO_ENCODER", "cpu").strip().lower()
+NVENC_CQ = int(os.environ.get("VIDEO_NVENC_CQ", "21"))
+
+log = logging.getLogger("immich-straighten")
 
 Strength = Literal["off", "gentle", "normal", "strong"]
 
@@ -183,21 +190,72 @@ def _filters(info: MediaInfo, edit: Edit, preview: bool, detect: bool) -> str:
     return ",".join(chain)
 
 
-def _encoder(info: MediaInfo, preview: bool) -> list[str]:
-    if preview:
-        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
-                "-pix_fmt", "yuv420p", "-color_range", "tv"]
-    if not info.hdr:
-        return ["-c:v", "libx264", "-preset", "medium", "-crf", str(CRF),
-                "-pix_fmt", "yuv420p", "-color_range", "tv"]
-    args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(HDR_CRF),
-            "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]
-    params = ["log-level=error"]
-    for flag, param, value in (("-color_primaries", "colorprim", info.color_primaries),
-                               ("-color_trc", "transfer", info.color_transfer),
-                               ("-colorspace", "colormatrix", info.color_space)):
+def _nvenc_works(codec: str, pix_fmt: str) -> bool:
+    """Whether ffmpeg can encode a few frames with `codec` here (needs the GPU and its driver)."""
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=c=gray:s=256x256:r=30:d=0.2", "-pix_fmt", pix_fmt,
+             "-c:v", codec, "-f", "null", "-"],
+            capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.warning("Could not test %s: %s", codec, exc)
+        return False
+    if result.returncode != 0:
+        lines = result.stderr.strip().splitlines()  # the first line says why, e.g. no libcuda
+        log.warning("%s is not usable: %s", codec, lines[0] if lines else result.returncode)
+    return result.returncode == 0
+
+
+@functools.cache
+def encoders() -> dict[str, str]:
+    """The encoder for SDR video ("sdr") and for HDR video ("hdr"), checked once."""
+    chosen = {"sdr": "libx264", "hdr": "libx265"}
+    if ENCODER == "nvenc":
+        if _nvenc_works("h264_nvenc", "yuv420p"):
+            chosen["sdr"] = "h264_nvenc"
+        # 10-bit HEVC needs a Pascal (GTX 10xx) or newer GPU
+        if _nvenc_works("hevc_nvenc", "p010le"):
+            chosen["hdr"] = "hevc_nvenc"
+    elif ENCODER != "cpu":
+        log.warning("Unknown VIDEO_ENCODER %r, using the CPU", ENCODER)
+    log.info("Video encoders: %s for SDR, %s for HDR", chosen["sdr"], chosen["hdr"])
+    return chosen
+
+
+def _color_args(info: MediaInfo) -> list[str]:
+    args = []
+    for flag, value in (("-color_primaries", info.color_primaries),
+                        ("-color_trc", info.color_transfer),
+                        ("-colorspace", info.color_space)):
         if value:
             args += [flag, value]
+    return args
+
+
+def _encoder(info: MediaInfo, preview: bool, gpu: bool = True) -> list[str]:
+    chosen = encoders() if gpu else {"sdr": "libx264", "hdr": "libx265"}
+    if preview or not info.hdr:
+        if chosen["sdr"] == "h264_nvenc":
+            quality = ["-preset", "p1", "-cq", "28"] if preview else \
+                      ["-preset", "p6", "-tune", "hq", "-cq", str(NVENC_CQ)]
+            return ["-c:v", "h264_nvenc", *quality, "-rc", "vbr", "-b:v", "0",
+                    "-profile:v", "high", "-pix_fmt", "yuv420p", "-color_range", "tv"]
+        quality = ["-preset", "veryfast", "-crf", "26"] if preview else \
+                  ["-preset", "medium", "-crf", str(CRF)]
+        return ["-c:v", "libx264", *quality, "-pix_fmt", "yuv420p", "-color_range", "tv"]
+    if chosen["hdr"] == "hevc_nvenc":
+        return ["-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr",
+                "-cq", str(NVENC_CQ), "-b:v", "0", "-profile:v", "main10",
+                "-pix_fmt", "p010le", "-color_range", "tv", "-tag:v", "hvc1", *_color_args(info)]
+    args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(HDR_CRF),
+            "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", *_color_args(info)]
+    params = ["log-level=error"]
+    for param, value in (("colorprim", info.color_primaries),
+                         ("transfer", info.color_transfer),
+                         ("colormatrix", info.color_space)):
+        if value:
             params.append(f"{param}={value}")
     return args + ["-x265-params", ":".join(params)]
 
@@ -262,13 +320,24 @@ async def render(src: Path, info: MediaInfo, edit: Edit, out: Path, *, preview: 
                 [*seek, "-map", "0:v:0", "-vf", _filters(info, edit, preview, detect=True),
                  "-f", "null", "-"],
                 work, duration, "analysing motion", on_progress, cancel)
-        await _run_ffmpeg(
-            [*seek, "-map", "0:v:0", "-map", "0:a:0?",
-             "-vf", _filters(info, edit, preview, detect=False),
-             *_encoder(info, preview), "-c:a", "aac", "-b:a", "192k",
-             "-map_metadata", "0", "-movflags", "+faststart+use_metadata_tags",
-             "-f", "mp4", str(out)],
-            work, duration, "encoding", on_progress, cancel)
+
+        async def encode(gpu: bool) -> None:
+            await _run_ffmpeg(
+                [*seek, "-map", "0:v:0", "-map", "0:a:0?",
+                 "-vf", _filters(info, edit, preview, detect=False),
+                 *_encoder(info, preview, gpu), "-c:a", "aac", "-b:a", "192k",
+                 "-map_metadata", "0", "-movflags", "+faststart+use_metadata_tags",
+                 "-f", "mp4", str(out)],
+                work, duration, "encoding", on_progress, cancel)
+
+        try:
+            await encode(gpu=True)
+        except VideoError as exc:
+            if _encoder(info, preview, gpu=True) == _encoder(info, preview, gpu=False):
+                raise
+            # e.g. the GPU is busy with other encodes, or its driver was updated under us
+            log.warning("GPU encoding failed (%s), encoding on the CPU instead", exc)
+            await encode(gpu=False)
     except BaseException:
         out.unlink(missing_ok=True)
         raise

@@ -61,7 +61,7 @@ Don't need videos? Version v1.1.0 is the simpler photo-only editor (see [Install
 - **An HTTPS address for the editor**, from a reverse proxy such as Traefik, Caddy or nginx. Each request carries the user's Immich API key, so don't serve it over plain HTTP outside a trusted home network.
 - **About 1 GB of free RAM per save** of a 50-megapixel photo. The compose file limits the container to 3 GB.
 - **Disk space for videos:** a few GB free for the `work` volume. A 30-second 4K clip is about 400 MB, and the service keeps a few copies of it while you edit.
-- **A reasonably fast CPU for videos:** stabilizing and encoding run on the CPU. A 4K or HDR save can take several minutes, and a preview of a long clip takes a while too.
+- **A reasonably fast CPU for videos:** stabilizing and encoding run on the CPU. A 4K or HDR save can take several minutes, and a preview of a long clip takes a while too. An NVIDIA GPU can take over the encoding; see [Encoding on an NVIDIA GPU](#encoding-on-an-nvidia-gpu).
 - **For RAW files:** Immich's *Generate full-size image* setting must be on (Administration → Settings → Image Settings), because this service edits Immich's full-size JPEG of a RAW photo.
 - **For the optional Immich hotkey:** Traefik with the `rewritebody` plugin. Everything else works with any reverse proxy.
 
@@ -173,6 +173,23 @@ With a prebuilt image, build and copy it again as in step 3, then recreate the c
 
 Without a writable `work` volume, photos still work but video editing is turned off, and the log says so. If you use a bind mount (a host folder) instead of a named volume, the container's user `nobody` must be able to write to it, e.g. `chown 65534:65534` on the host folder. If you change `WORK_DIR`, change the volume's mount point to the same path.
 
+## Encoding on an NVIDIA GPU
+
+Encoding is usually the slowest part of a save. An NVIDIA GPU can do it instead of the CPU:
+
+1. On the host, install the NVIDIA driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). If Immich already transcodes on this GPU, both are installed.
+2. In `docker-compose.yml`, uncomment the `deploy:` block and set `VIDEO_ENCODER: nvenc`.
+3. Rebuild and restart. The log then says which encoders are used, e.g. `Video encoders: h264_nvenc for SDR, libx265 for HDR`.
+
+What the GPU encodes depends on its generation:
+
+- **All NVENC GPUs**, including Maxwell cards such as the GTX 860M/960M/750 Ti: normal videos (H.264) and all previews.
+- **Pascal (GTX 10xx) and newer** also encode HDR videos as 10-bit HEVC. On older GPUs HDR saves stay on the CPU.
+
+Stabilization, cropping and decoding still run on the CPU, so a stabilized save speeds up less than a plain trim. If the GPU can't be used at startup, or an encode on it fails (for example because other programs are using all its encoding sessions), the CPU takes over and the log says so. The image's ffmpeg needs NVIDIA driver 530 or newer, so Kepler GPUs (driver 470 at most) don't work.
+
+GPU encoding makes slightly bigger files than the CPU for the same quality. `VIDEO_NVENC_CQ` sets the quality: lower is better and bigger.
+
 ## Security
 
 - **No keys on disk:** the server writes no API keys or settings anywhere. Every Immich call uses the user's own API key, so Immich enforces what each person may see and change.
@@ -209,6 +226,8 @@ Environment variables for the container:
 | `VIDEO_PREVIEW_HEIGHT` | `720` | Height of the stabilization preview |
 | `VIDEO_CRF` | `18` | Quality of saved H.264 videos (lower is better and bigger) |
 | `VIDEO_HDR_CRF` | `20` | Quality of saved HDR (HEVC) videos |
+| `VIDEO_ENCODER` | `cpu` | `nvenc` to encode on an NVIDIA GPU (see [Encoding on an NVIDIA GPU](#encoding-on-an-nvidia-gpu)) |
+| `VIDEO_NVENC_CQ` | `21` | Quality of videos saved on the GPU (lower is better and bigger) |
 | `VIDEO_FILENAME_SUFFIX` | `-edited` | Added to the original video's file name |
 | `VIDEO_IDLE_SECONDS` | `1800` | Video work files are deleted after this many seconds without use |
 | `LOG_LEVEL` | `INFO` | Python log level |

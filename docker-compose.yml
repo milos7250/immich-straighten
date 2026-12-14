@@ -30,11 +30,22 @@ services:
       # VIDEO_PREVIEW_HEIGHT: "720"
       # VIDEO_CRF: "18"
       # VIDEO_HDR_CRF: "20"
+      # VIDEO_ENCODER: nvenc     # encode on an NVIDIA GPU; also uncomment `deploy:` below
+      # VIDEO_NVENC_CQ: "21"
       # VIDEO_FILENAME_SUFFIX: "-edited"
       # VIDEO_IDLE_SECONDS: "1800"
       # WORK_DIR: /work
     volumes:
       - work:/work
+    # --- Optional: encode videos on an NVIDIA GPU (README, "Encoding on an NVIDIA GPU"). ---
+    # Needs the NVIDIA driver and the NVIDIA Container Toolkit on the host, and VIDEO_ENCODER: nvenc.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu, compute, video]
     networks:
       - immich
       # - proxy            # uncomment if your reverse proxy is on its own network (see below)
