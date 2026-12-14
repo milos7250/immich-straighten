@@ -13,7 +13,7 @@ The original photo is never changed. When you save, the service:
 
 1. edits the **full-resolution** original: straightens it and crops away the empty corners (keeping the aspect ratio), or applies your own crop or perspective fix,
 2. uploads the result as a **new photo** (`<name>-straightened.jpg`), keeping the EXIF date, camera and GPS,
-3. puts it in the **same albums** and shared links, with the same favourite status, archive status and tags,
+3. puts it in the **same albums** (unless you untick *Add to albums*) and shared links, with the same favourite status, archive status and tags,
 4. copies the original's sidecar, so dates, locations and descriptions you changed in Immich come along,
 5. **stacks the original under the new photo**, which becomes the stack's main photo. Edit the same photo again and the newest copy goes on top of that stack, with the earlier copies and the original under it.
 
@@ -36,6 +36,7 @@ You can also edit photos that someone else shared with you, through partner shar
   - This replaces the angle and crop, since the corners already decide both. The 90° buttons still work.
 - **Compare with the original:** hold `O` (or `\`) to see the photo as it is in Immich, with no rotation, crop or perspective. Let go to get your edit back.
 - **Quality**, next to the Save button: **Auto** (the default) makes the saved JPEG about as big as the original, for each pixel kept, so a cropped photo shrinks with its crop. Maximum, High, Medium and Low are JPEG quality 98, 95, 90 and 80. PNG photos stay lossless PNG. The page remembers your choice.
+- **Add to albums**, next to the Save button: on by default. Untick it to keep the copy out of all albums; favourite, shared links, tags and the stack are still copied. The page remembers your choice, for photos and videos alike.
 - **Keyboard:** the shortcuts for the current mode are listed under the controls.
 - **Videos:** open a video to trim, crop and stabilize it; see Videos below.
 

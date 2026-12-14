@@ -81,6 +81,7 @@
   .toolbar .sep { width: 1px; background: var(--line); margin: 0 4px; }
   .toolbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
   .toolbar select { padding: 6px 8px; }
+  .toolbar input[type=checkbox] { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
   .ksinfo { color: var(--muted); font-variant-numeric: tabular-nums; align-self: center; }
   .spacer { flex: 1; }
   #busy { position: fixed; inset: 0; background: #000b; display: none; align-items: center; justify-content: center; z-index: 10; flex-direction: column; gap: 14px; }
@@ -224,6 +225,7 @@
         <button id="renderBtn" title="Render the stabilized result to check it (Enter)">Render preview</button>
         <label title="Auto keeps the original's bitrate, so the file is about as big per second and per pixel">Quality
           <select id="vQuality" aria-label="Quality of the saved video"></select></label>
+        <label title="Put the copy in the albums the original is in"><input type="checkbox" id="vAlbums"> Add to albums</label>
         <button class="primary" id="saveVideoBtn">Save as new video</button>
       </div>
       <div class="dial" id="dial">
@@ -250,6 +252,7 @@
         <button id="resetBtn" title="Reset (R)">Reset</button>
         <label id="qualityLabel" title="Auto makes the file about as big as the original, per pixel">Quality
           <select id="quality" aria-label="Quality of the saved photo"></select></label>
+        <label id="albumsLabel" title="Put the copy in the albums the original is in"><input type="checkbox" id="albums"> Add to albums</label>
         <button class="primary" id="saveBtn">Save as new photo</button>
       </div>
       <div class="toolbar" id="cropBar" hidden>
@@ -845,7 +848,7 @@
     const v = state.video, ms = (t) => Math.round(t * 1000) / 1000;
     const end = v.end >= v.duration - 1e-6 ? Math.ceil(v.fullEnd * 1000) / 1000 : ms(v.end);
     const body = { assetId: state.assetId, start: ms(v.start), end, stabilize: v.stabilize,
-                   quality: $('vQuality').value };
+                   quality: $('vQuality').value, albums: $('vAlbums').checked };
     const crop = videoCrop();
     if (crop) body.crop = crop;
     return body;
@@ -1319,7 +1322,7 @@
     if (ks) $('ksAspect').value = state.keystone.aspect;
     // video mode: no tilt, turns, levelling or perspective; trim, aspect and stabilization instead
     const vid = !!state.video;
-    for (const id of ['dial', 'rotL', 'rotR', 'turnSep', 'levelBtn', 'ksBtn', 'saveBtn', 'qualityLabel', 'aspectLabel']) $(id).hidden = vid;
+    for (const id of ['dial', 'rotL', 'rotR', 'turnSep', 'levelBtn', 'ksBtn', 'saveBtn', 'qualityLabel', 'albumsLabel', 'aspectLabel']) $(id).hidden = vid;
     $('timeline').hidden = !vid;
     $('videoBar').hidden = !vid;
     $('hdrNote').hidden = !(vid && state.video.hdr);
@@ -1733,6 +1736,11 @@
   }
   function albumsText(res) {
     const names = res.albumsAdded;
+    if (res.albums === false) {
+      return 'Not added to any albums (Add to albums was off).' +
+        (res.mine ? ' The original is stacked under it.'
+                  : ' The original belongs to someone else, so it was left as it is and nothing was stacked.');
+    }
     if (res.mine) {
       const albums = names == null ? 'It is in the same albums as the original'
         : names.length ? 'Added to the same albums as the original: ' + quoted(names)
@@ -1769,6 +1777,16 @@
   }
   qualityPicker('quality', 'immich-straighten-quality-photo');
   qualityPicker('vQuality', 'immich-straighten-quality-video');
+  // Adding the copy to albums: one choice for photos and videos, on unless turned off here before.
+  const ALBUMS_KEY = 'immich-straighten-albums';
+  for (const id of ['albums', 'vAlbums']) {
+    $(id).checked = localStorage.getItem(ALBUMS_KEY) !== 'off';
+    $(id).onchange = () => {
+      const on = $(id).checked;
+      localStorage.setItem(ALBUMS_KEY, on ? 'on' : 'off');
+      $('albums').checked = $('vAlbums').checked = on;
+    };
+  }
 
   $('saveBtn').onclick = async () => {
     const ks = state.keystone;
@@ -1784,7 +1802,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ assetId: state.assetId, angle, crop: crop || undefined, keystone,
-                              quality: $('quality').value }),
+                              quality: $('quality').value, albums: $('albums').checked }),
       });
       const res = await r.json();
       const what = [];

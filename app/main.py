@@ -611,6 +611,7 @@ class StraightenRequest(BaseModel):
     keystone: KeystoneRequest | None = Field(
         None, description="Perspective correction; replaces the fine angle and the crop (only 90° turns apply)")
     quality: QualityName = Field("high", description="JPEG quality; auto matches the original's size per pixel")
+    albums: bool = Field(True, description="Add the copy to the original's albums")
 
 
 @app.post("/api/straighten")
@@ -674,11 +675,12 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
              size[0], size[1], req.angle, "custom" if crop else "auto", "yes" if keystone else "no", req.quality,
              f" = {jpeg_q}" if jpeg_q else "", "" if mine else ", not owner")
 
-    warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=used_fallback)
+    warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=used_fallback,
+                                               add_albums=req.albums)
     quality = {"preset": req.quality, "format": "png"} if jpeg_q is None else \
               {"preset": req.quality, "format": "jpeg", "jpegQuality": jpeg_q}
     quality.update(bytes=len(data), originalBytes=source_bytes)
-    return _saved(mine, albums_added, new_id, size, warnings, quality)
+    return _saved(mine, albums_added, new_id, size, warnings, quality, req.albums)
 
 
 def _upload_fields(info: dict, filename: str, mine: bool) -> dict:
@@ -692,9 +694,10 @@ def _upload_fields(info: dict, filename: str, mine: bool) -> dict:
 
 
 def _saved(mine: bool, albums_added: list[str] | None, new_id: str, size: tuple[int, int],
-           warnings: list[str], quality: dict) -> dict:
+           warnings: list[str], quality: dict, albums: bool = True) -> dict:
     return {
         "mine": mine,
+        "albums": albums,  # whether adding to albums was asked for
         "albumsAdded": albums_added,  # names; None when they couldn't be listed
         "quality": quality,
         "newId": new_id,
@@ -706,12 +709,13 @@ def _saved(mine: bool, albums_added: list[str] | None, new_id: str, size: tuple[
 
 
 async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bool,
-                      exif_fallback: bool) -> tuple[list[str], list[str]]:
+                      exif_fallback: bool, add_albums: bool = True) -> tuple[list[str], list[str] | None]:
     """Copy albums, shared links, favourite, sidecar, tags and stacking from the original
     `info` to the uploaded copy `new_id`; for someone else's asset, add the copy to their
     albums you may add to. With `exif_fallback` (or not `mine`), set date, location and
-    description through the API. Returns (warnings, names of the albums the copy was added to,
-    or None if they couldn't be listed)."""
+    description through the API. With `add_albums` off, the copy is added to no albums.
+    Returns (warnings, names of the albums the copy was added to, or None if they couldn't
+    be listed)."""
     asset_id = info["id"]
     # Everything below is best effort: the new asset exists now, so report problems instead of failing.
     warnings: list[str] = []
@@ -729,7 +733,7 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
     if mine:
         copied = await step("Copying albums, shared links, favourite and sidecar", immich(
             "PUT", "/assets/copy", key,
-            json={"sourceId": asset_id, "targetId": new_id, "albums": True, "sharedLinks": True,
+            json={"sourceId": asset_id, "targetId": new_id, "albums": add_albums, "sharedLinks": True,
                   "favorite": True, "sidecar": True, "stack": False},
         ))
 
@@ -739,7 +743,7 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
                                               json={"tagIds": tag_ids, "assetIds": [new_id]}))
 
     albums_added: list[str] | None = []
-    if mine and copied:
+    if mine and add_albums and copied:
         # Immich copied the album memberships; ask which albums those are, to tell the user.
         try:
             albums = (await immich("GET", "/albums", key, params={"assetId": new_id})).json()
@@ -747,9 +751,9 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
         except HTTPException as e:
             log.info("Listing the copy's albums failed: %s", e.detail)
             albums_added = None
-    elif mine:
+    elif mine and add_albums:
         albums_added = None
-    if not mine:
+    if not mine and add_albums:
         # Add the copy to the albums you can see the original in and are allowed to add to
         # (your own albums, and shared albums where you're an editor).
         try:
@@ -910,6 +914,7 @@ class VideoEditRequest(BaseModel):
     crop: CropRect | None = None
     stabilize: Literal["off", "gentle", "normal", "strong"] = "off"
     quality: QualityName = Field("high", description="Quality of a save; auto keeps the original's bitrate")
+    albums: bool = Field(True, description="Add the copy to the original's albums")
 
 
 TRIM_SLACK = 1.0  # seconds an end point may overshoot the duration and still be clamped
@@ -1002,10 +1007,12 @@ async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session:
                  "" if mine else ", not owner")
         progress("finishing", 1.0)
         # Container metadata is carried over by ffmpeg; only someone else's video needs Immich's values.
-        warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=not mine)
+        warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=not mine,
+                                                       add_albums=req.albums)
         quality = {"preset": req.quality, **used, "bitrate": result.video_bitrate,
                    "originalBitrate": media.video_bitrate, "bytes": out.stat().st_size}
-        job.result = _saved(mine, albums_added, new_id, (result.width, result.height), warnings, quality)
+        job.result = _saved(mine, albums_added, new_id, (result.width, result.height), warnings, quality,
+                            req.albums)
         job.output = None
         shutil.rmtree(job.dir, ignore_errors=True)
 
