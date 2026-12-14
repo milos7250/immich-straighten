@@ -197,3 +197,47 @@ async def test_render_falls_back_to_cpu_when_gpu_encode_fails(monkeypatch, clip_
 
 def test_nvenc_check_fails_cleanly_without_gpu():
     assert video._nvenc_works("h264_nvenc", "yuv420p") is False
+
+
+def test_probe_reports_video_bitrate(clip_sdr):
+    assert probe(clip_sdr).video_bitrate > 0
+
+
+def test_encoder_quality_presets(monkeypatch):
+    _use_encoders(monkeypatch, "libx264", "libx265")
+    crf = lambda args: args[args.index("-crf") + 1]
+    assert crf(video._encoder(SDR, preview=False, quality="high")) == "18"
+    assert crf(video._encoder(SDR, preview=False, quality="low")) == "26"
+    assert crf(video._encoder(HDR, preview=False, quality="max")) == "17"
+    # the preview stays quick whatever is chosen for saving
+    assert crf(video._encoder(SDR, preview=True, quality="max")) == "26"
+    _use_encoders(monkeypatch, "h264_nvenc", "hevc_nvenc")
+    args = video._encoder(SDR, preview=False, quality="medium")
+    assert args[args.index("-cq") + 1] == "25"
+
+
+def test_encoder_auto_uses_bitrate(monkeypatch):
+    _use_encoders(monkeypatch, "h264_nvenc", "libx265")
+    args = video._encoder(SDR, preview=False, quality="auto", bitrate=4_000_000)
+    assert args[args.index("-b:v") + 1] == "4000000" and "-cq" not in args
+    args = video._encoder(HDR, preview=False, quality="auto", bitrate=4_000_000)
+    assert args[args.index("-b:v") + 1] == "4000000" and "-crf" not in args
+
+
+def test_target_bitrate_scales_with_crop():
+    info = video.replace(SDR, video_bitrate=10_000_000)
+    assert video.target_bitrate(info, Edit(0, 1, None, "off", "auto")) == 10_000_000
+    quarter = video.target_bitrate(info, Edit(0, 1, (-0.25, -0.25, 0.25, 0.25), "off", "auto"))
+    assert abs(quarter - 2_500_000) < 50_000
+    assert video.target_bitrate(info, Edit(0, 1, None, "off", "high")) is None
+    assert video.target_bitrate(SDR, Edit(0, 1, None, "off", "auto")) is None  # bitrate unknown
+    tiny = video.replace(SDR, video_bitrate=100_000)
+    assert video.target_bitrate(tiny, Edit(0, 1, None, "off", "auto")) == video.MIN_BITRATE
+
+
+async def test_render_auto_matches_original_bitrate(clip_sdr, tmp_path):
+    info = probe(clip_sdr)
+    out = tmp_path / "o.mp4"
+    r = await render(clip_sdr, info, Edit(0, 3, None, "off", "auto"), out,
+                     preview=False, work=tmp_path, on_progress=lambda *a: None)
+    assert 0.6 < r.video_bitrate / info.video_bitrate < 1.5

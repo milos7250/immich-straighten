@@ -222,6 +222,8 @@
           <button data-view="edit" title="Edit trim and crop (P)">Edit</button><button data-view="preview" title="Play the rendered preview (P)">Preview</button>
         </span>
         <button id="renderBtn" title="Render the stabilized result to check it (Enter)">Render preview</button>
+        <label title="Auto keeps the original's bitrate, so the file is about as big per second and per pixel">Quality
+          <select id="vQuality" aria-label="Quality of the saved video"></select></label>
         <button class="primary" id="saveVideoBtn">Save as new video</button>
       </div>
       <div class="dial" id="dial">
@@ -246,6 +248,8 @@
         <button id="ksBtn" title="Fix perspective: stretch a document or sign to a rectangle (K)">Perspective</button>
         <span class="sep"></span>
         <button id="resetBtn" title="Reset (R)">Reset</button>
+        <label id="qualityLabel" title="Auto makes the file about as big as the original, per pixel">Quality
+          <select id="quality" aria-label="Quality of the saved photo"></select></label>
         <button class="primary" id="saveBtn">Save as new photo</button>
       </div>
       <div class="toolbar" id="cropBar" hidden>
@@ -287,6 +291,8 @@
     <div class="card">
       <h2>Saved</h2>
       <p id="doneText"></p>
+      <p id="doneAlbums"></p>
+      <p id="doneQuality"></p>
       <div id="doneWarnings"></div>
       <div class="row">
         <a class="btn primary" id="openNew" href="#">Open in Immich</a>
@@ -838,7 +844,8 @@
   function videoEdit() {
     const v = state.video, ms = (t) => Math.round(t * 1000) / 1000;
     const end = v.end >= v.duration - 1e-6 ? Math.ceil(v.fullEnd * 1000) / 1000 : ms(v.end);
-    const body = { assetId: state.assetId, start: ms(v.start), end, stabilize: v.stabilize };
+    const body = { assetId: state.assetId, start: ms(v.start), end, stabilize: v.stabilize,
+                   quality: $('vQuality').value };
     const crop = videoCrop();
     if (crop) body.crop = crop;
     return body;
@@ -1312,7 +1319,7 @@
     if (ks) $('ksAspect').value = state.keystone.aspect;
     // video mode: no tilt, turns, levelling or perspective; trim, aspect and stabilization instead
     const vid = !!state.video;
-    for (const id of ['dial', 'rotL', 'rotR', 'turnSep', 'levelBtn', 'ksBtn', 'saveBtn', 'aspectLabel']) $(id).hidden = vid;
+    for (const id of ['dial', 'rotL', 'rotR', 'turnSep', 'levelBtn', 'ksBtn', 'saveBtn', 'qualityLabel', 'aspectLabel']) $(id).hidden = vid;
     $('timeline').hidden = !vid;
     $('videoBar').hidden = !vid;
     $('hdrNote').hidden = !(vid && state.video.hdr);
@@ -1697,16 +1704,52 @@
 
   // ----------------------------------------------------------------- save
   // The "Saved" view, for the result of a photo or video save; `what` lists the edits.
+  const QUALITY_NAMES = { auto: 'Auto', max: 'Maximum', high: 'High', medium: 'Medium', low: 'Low' };
+  const ENCODER_NAMES = { libx264: 'H.264 on the CPU', libx265: 'HEVC on the CPU',
+                          h264_nvenc: 'H.264 on the GPU', hevc_nvenc: 'HEVC on the GPU' };
+  const quoted = (names) => names.map((n) => '“' + n + '”').join(', ');
+  function fmtBytes(n) {
+    return n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB'
+         : Math.max(1, Math.round(n / 1e3)) + ' kB';
+  }
+  const fmtRate = (bps) => (bps / 1e6).toFixed(bps < 1e7 ? 1 : 0) + ' Mbit/s';
+  // "Quality: Auto, JPEG quality 87 · 2.4 MB (original 2.6 MB)", or the video's encoder and bitrate.
+  function qualityText(q) {
+    if (!q) return '';
+    const parts = [];
+    let how = QUALITY_NAMES[q.preset] || q.preset;
+    if (q.format === 'png') how = 'lossless PNG (the original is a PNG)';
+    else if (q.format === 'jpeg') how += ', JPEG quality ' + q.jpegQuality;
+    else {
+      if (q.targetBitrate) how += ', aiming for ' + fmtRate(q.targetBitrate);
+      else if (q.crf != null) how += ', CRF ' + q.crf;
+      else if (q.cq != null) how += ', CQ ' + q.cq;
+      if (q.encoder) how += ', ' + (ENCODER_NAMES[q.encoder] || q.encoder);
+    }
+    parts.push('Quality: ' + how);
+    if (q.bitrate) parts.push(fmtRate(q.bitrate) + (q.originalBitrate ? ` (original ${fmtRate(q.originalBitrate)})` : ''));
+    if (q.bytes) parts.push(fmtBytes(q.bytes) + (q.originalBytes ? ` (original ${fmtBytes(q.originalBytes)})` : ''));
+    return parts.join(' · ') + '.';
+  }
+  function albumsText(res) {
+    const names = res.albumsAdded;
+    if (res.mine) {
+      const albums = names == null ? 'It is in the same albums as the original'
+        : names.length ? 'Added to the same albums as the original: ' + quoted(names)
+        : 'The original isn\'t in any albums, so neither is the copy';
+      return albums + '. The original is stacked under it.';
+    }
+    return (names && names.length ? 'Added to ' + quoted(names) + '. '
+                                   : 'Not added to any albums. ') +
+      'The original belongs to someone else, so it was left as it is and nothing was stacked.';
+  }
   function showDone(res, what) {
     $('doneText').textContent =
-      `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')}). ` +
-      (res.mine
-        ? 'It is in the same albums, and the original is stacked under it.'
-        : 'It is in your own library, with the original\'s date, place and description' +
-          (res.albumsAdded && res.albumsAdded.length
-            ? ', and was added to ' + res.albumsAdded.map(n => '“' + n + '”').join(', ') + '. '
-            : '. ') +
-          'The original belongs to someone else, so it was left as it is and nothing was stacked.');
+      `Uploaded an edited copy (${res.width}×${res.height}, ${what.join(', ')})` +
+      (res.mine ? '.' : ' to your own library, with the original\'s date, place and description.');
+    $('doneAlbums').textContent = albumsText(res);
+    $('doneQuality').textContent = qualityText(res.quality);
+    $('doneQuality').hidden = !res.quality;
     $('doneWarnings').innerHTML = '';
     for (const w of res.warnings || []) {
       const p = document.createElement('p'); p.className = 'warn'; p.textContent = '⚠ ' + w;
@@ -1715,6 +1758,18 @@
     $('openNew').href = res.url;
     show('done');
   }
+  // ----------------------------------------------------------------- save quality
+  const QUALITIES = [['auto', 'Auto (match original size)'], ['max', 'Maximum'], ['high', 'High'],
+                     ['medium', 'Medium'], ['low', 'Low']];
+  function qualityPicker(id, storeKey) {
+    const sel = $(id), saved = localStorage.getItem(storeKey);
+    for (const [value, label] of QUALITIES) sel.add(new Option(label, value));
+    sel.value = QUALITIES.some(([v]) => v === saved) ? saved : 'auto';
+    sel.onchange = () => localStorage.setItem(storeKey, sel.value);
+  }
+  qualityPicker('quality', 'immich-straighten-quality-photo');
+  qualityPicker('vQuality', 'immich-straighten-quality-video');
+
   $('saveBtn').onclick = async () => {
     const ks = state.keystone;
     const angle = ks ? state.quarter * 90 : round1(totalAngle());
@@ -1728,7 +1783,8 @@
       const r = await api('/api/straighten', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assetId: state.assetId, angle, crop: crop || undefined, keystone }),
+        body: JSON.stringify({ assetId: state.assetId, angle, crop: crop || undefined, keystone,
+                              quality: $('quality').value }),
       });
       const res = await r.json();
       const what = [];

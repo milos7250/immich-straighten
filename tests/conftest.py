@@ -144,6 +144,8 @@ class ImmichMock:
         self.headers: dict[str, httpx.Headers] = {}  # path -> headers of the last request to it
         self.closed: list[str] = []  # paths whose streamed bodies were closed
         self.send_length = True  # Content-Length on downloads, like Immich
+        self.albums: list[dict] = []  # what GET /albums answers
+        self.albums_status = 200  # e.g. 403 for a key without album.read
         self.add_asset(VIDEO_ID, "VIDEO", duration="0:00:31.500000", name="MVI_0001.MOV")
         self.add_asset(LONG_VIDEO_ID, "VIDEO", duration="0:11:40.000000", name="long.mp4")
         self.add_asset(IMAGE_ID, "IMAGE", duration="0:00:00.00000", name="IMG_0001.JPG")
@@ -194,7 +196,9 @@ class ImmichMock:
                 headers["Content-Length"] = str(len(data))
             return httpx.Response(200, stream=_Stream(data, close), headers=headers)
         if path == "/albums":
-            return httpx.Response(200, json=[])
+            if self.albums_status != 200:
+                return httpx.Response(self.albums_status, json={"message": "Missing permission"})
+            return httpx.Response(200, json=self.albums)
         return httpx.Response(200, json={})  # copy, tags, stacks, album adds: recorded in .calls
 
 

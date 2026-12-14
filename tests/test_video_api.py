@@ -189,6 +189,18 @@ async def test_save_uploads_and_stacks(api, video_jobs, immich_mock):
     assert not (video_jobs.jobs_dir / job_id).exists()
 
 
+async def test_save_reports_quality(api, video_jobs, immich_mock):
+    r = await api.post("/api/video/save", headers=S,
+                       json={"assetId": VIDEO_ID, "start": 0.5, "end": 2.0, "quality": "medium"})
+    q = (await wait_job(api, r.json()["jobId"]))["result"]["quality"]
+    assert q["preset"] == "medium" and q["encoder"] == "libx264" and q["crf"] == 22
+    assert q["bitrate"] > 0 and q["originalBitrate"] > 0 and q["bytes"] > 0
+    r = await api.post("/api/video/save", headers=S,
+                       json={"assetId": VIDEO_ID, "start": 0.5, "end": 2.0, "quality": "auto"})
+    q = (await wait_job(api, r.json()["jobId"]))["result"]["quality"]
+    assert q["preset"] == "auto" and q["targetBitrate"] > 0 and "crf" not in q
+
+
 async def test_save_nothing_to_change(api, video_jobs):
     r = await api.post("/api/video/save", headers=S, json={"assetId": VIDEO_ID, "start": 0, "end": 31.5})
     assert r.status_code == 400
@@ -218,6 +230,30 @@ async def test_photo_straighten_still_works(api, immich_mock):
     assert ("PUT", "/assets/copy") in immich_mock.calls
     stack = [c for c in immich_mock.requests if c[1] == "/stacks"][0]
     assert stack[2] == {"assetIds": [body["newId"], IMAGE_ID]}
+
+
+async def test_photo_save_reports_quality_and_albums(api, immich_mock):
+    immich_mock.clip = _photo()
+    immich_mock.albums = [{"id": "a2", "albumName": "Trip"}, {"id": "a1", "albumName": "Best"}]
+    r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5, "quality": "auto"}, headers=H)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["albumsAdded"] == ["Best", "Trip"]
+    # the albums are asked for the new copy, after Immich copied them
+    assert ("GET", "/albums") in immich_mock.calls
+    q = body["quality"]
+    assert q["preset"] == "auto" and q["format"] == "jpeg" and 60 <= q["jpegQuality"] <= 98
+    assert q["bytes"] <= q["originalBytes"]
+
+
+async def test_photo_albums_unknown_without_album_read(api, immich_mock):
+    immich_mock.clip = _photo((200, 150))
+    immich_mock.albums_status = 403
+    r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5}, headers=H)
+    body = r.json()
+    assert body["albumsAdded"] is None and body["warnings"] == []
+    assert body["quality"] == {"preset": "high", "format": "jpeg", "jpegQuality": 95,
+                               "bytes": body["quality"]["bytes"], "originalBytes": len(immich_mock.clip)}
 
 
 async def test_straighten_refuses_video(api):
@@ -312,3 +348,25 @@ async def test_unwritable_work_dir_keeps_photos_working(api, immich_mock, tmp_pa
         r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5}, headers=H)
         assert r.status_code == 200, r.text
     assert main.jobs is None
+
+
+def _photo(size=(1200, 800)) -> bytes:
+    import io
+    from PIL import Image, ImageDraw
+    img = Image.effect_noise(size, 40).convert("RGB")
+    ImageDraw.Draw(img).rectangle((100, 100, 600, 500), fill=(200, 60, 30))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=75)
+    return out.getvalue()
+
+
+async def test_auto_jpeg_quality_matches_original_size():
+    from app.main import straighten_image
+    original = _photo()
+    data, ext, _, _, q = straighten_image(original, None, 0.0, (-0.5, -0.5, 0.5, 0.5), None, "auto")
+    assert ext == ".jpg" and 0.8 < len(data) / len(original) <= 1.0
+    high, _, _, _, hq = straighten_image(original, None, 0.0, (-0.5, -0.5, 0.5, 0.5), None, "high")
+    assert len(high) > len(data) and hq == 95 and 60 <= q < 95
+    # a crop to a quarter of the pixels aims at a quarter of the size
+    quarter, _, _, size, _ = straighten_image(original, None, 0.0, (-0.25, -0.25, 0.25, 0.25), None, "auto")
+    assert size == (600, 400) and len(quarter) <= len(original) / 4 * 1.05

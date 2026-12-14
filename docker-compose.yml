@@ -25,13 +25,9 @@ services:
       IMMICH_PUBLIC_URL: https://photos.example.com           # CHANGE ME: Immich, as opened in your browser
       STRAIGHTEN_PUBLIC_URL: https://straighten.example.com   # CHANGE ME: this app in your browser (used by the hotkey)
       # HOTKEY: Shift+E
-      # JPEG_QUALITY: "95"
       # MAX_VIDEO_SECONDS: "600"
       # VIDEO_PREVIEW_HEIGHT: "720"
-      # VIDEO_CRF: "18"
-      # VIDEO_HDR_CRF: "20"
       # VIDEO_ENCODER: nvenc     # encode on an NVIDIA GPU; also uncomment `deploy:` below
-      # VIDEO_NVENC_CQ: "21"
       # VIDEO_FILENAME_SUFFIX: "-edited"
       # VIDEO_IDLE_SECONDS: "1800"
       # WORK_DIR: /work

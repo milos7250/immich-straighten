@@ -16,15 +16,24 @@ from typing import Literal
 HDR_TRANSFERS = ("arib-std-b67", "smpte2084")
 
 PREVIEW_HEIGHT = int(os.environ.get("VIDEO_PREVIEW_HEIGHT", "720"))
-CRF = int(os.environ.get("VIDEO_CRF", "18"))
-HDR_CRF = int(os.environ.get("VIDEO_HDR_CRF", "20"))
 # "cpu" (x264/x265) or "nvenc" (an NVIDIA GPU, falling back to the CPU for what it can't encode)
 ENCODER = os.environ.get("VIDEO_ENCODER", "cpu").strip().lower()
-NVENC_CQ = int(os.environ.get("VIDEO_NVENC_CQ", "21"))
 
 log = logging.getLogger("immich-straighten")
 
 Strength = Literal["off", "gentle", "normal", "strong"]
+Quality = Literal["auto", "max", "high", "medium", "low"]
+
+# Quality chosen in the editor -> (x264 CRF, x265 CRF for HDR, NVENC CQ); lower is better and
+# bigger. "high" is what saves used before the choice existed. "auto" instead aims for the
+# original's bitrate (see target_bitrate), and falls back to "high" when that is unknown.
+QUALITIES: dict[str, tuple[int, int, int]] = {
+    "max": (15, 17, 18),
+    "high": (18, 20, 21),
+    "medium": (22, 24, 25),
+    "low": (26, 28, 29),
+}
+MIN_BITRATE = 300_000  # bits/s: the floor for "auto", so a tiny crop of a small video still looks fine
 
 # strength -> (vidstabdetect shakiness, vidstabtransform smoothing in frames).
 # Plan's starting values, kept after measuring 720p previews of a 13 s handheld
@@ -59,6 +68,7 @@ class MediaInfo:
     color_space: str | None
     rotation: int  # 0, 90, 180 or 270
     color_range: str | None = None  # "tv" (limited) or "pc" (full)
+    video_bitrate: int | None = None  # bits/s of the video stream, if known
 
 
 def _parse_rate(value: str | None) -> float:
@@ -116,6 +126,7 @@ def probe(path: Path) -> MediaInfo:
     transfer = video.get("color_transfer")
 
     return MediaInfo(
+        video_bitrate=_video_bitrate(data, video, streams, duration),
         width=width,
         height=height,
         duration=duration,
@@ -131,25 +142,63 @@ def probe(path: Path) -> MediaInfo:
     )
 
 
+def _int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _video_bitrate(data: dict, video: dict, streams: list[dict], duration: float) -> int | None:
+    """The video stream's bitrate; from the whole file less its audio when not stated."""
+    rate = _int(video.get("bit_rate"))
+    if rate > 0:
+        return rate
+    fmt = data.get("format", {})
+    total = _int(fmt.get("bit_rate"))
+    if not total and duration > 0:
+        total = int(_int(fmt.get("size")) * 8 / duration)
+    audio = sum(_int(s.get("bit_rate")) or 128_000 for s in streams if s.get("codec_type") == "audio")
+    return total - audio if total - audio > 0 else None
+
+
 @dataclass(frozen=True)
 class Edit:
     start: float  # seconds from the first displayed frame
     end: float
     crop: tuple[float, float, float, float] | None  # x0, y0, x1, y1 from the centre
     strength: Strength
+    quality: Quality = "high"
 
 
 def _even(value: float) -> int:
     return int(value) // 2 * 2
 
 
-def crop_filter(info: MediaInfo, crop: tuple[float, float, float, float]) -> str:
-    x0, y0, x1, y1 = (min(max(v, -0.5), 0.5) for v in crop)
+def crop_box(info: MediaInfo, crop: tuple[float, float, float, float] | None) -> tuple[int, int, int, int]:
+    """(width, height, x, y) of the crop in pixels, all even."""
+    x0, y0, x1, y1 = (min(max(v, -0.5), 0.5) for v in crop or (-0.5, -0.5, 0.5, 0.5))
     w = max(2, min(_even((x1 - x0) * info.width), _even(info.width)))
     h = max(2, min(_even((y1 - y0) * info.height), _even(info.height)))
     x = min(_even((0.5 + x0) * info.width), _even(info.width - w))
     y = min(_even((0.5 + y0) * info.height), _even(info.height - h))
-    return f"crop={w}:{h}:{x}:{y}"
+    return w, h, x, y
+
+
+def crop_filter(info: MediaInfo, crop: tuple[float, float, float, float]) -> str:
+    return "crop={}:{}:{}:{}".format(*crop_box(info, crop))
+
+
+def target_bitrate(info: MediaInfo, edit: Edit) -> int | None:
+    """For "auto" quality: the original's video bitrate, scaled down by the crop.
+
+    Keeping the bitrate keeps the size per second of video, so a trimmed clip is as much smaller
+    as it is shorter, and a cropped one as much smaller as it has fewer pixels.
+    """
+    if edit.quality != "auto" or not info.video_bitrate:
+        return None
+    w, h, _, _ = crop_box(info, edit.crop)
+    return max(MIN_BITRATE, round(info.video_bitrate * w * h / (info.width * info.height)))
 
 
 def _preview_size(info: MediaInfo) -> MediaInfo:
@@ -234,22 +283,39 @@ def _color_args(info: MediaInfo) -> list[str]:
     return args
 
 
-def _encoder(info: MediaInfo, preview: bool, gpu: bool = True) -> list[str]:
+def _rate_args(codec: str, quality: Quality, bitrate: int | None) -> list[str]:
+    """Rate control: an average bitrate for "auto", otherwise the preset's constant quality."""
+    if bitrate:
+        rate = ["-b:v", str(bitrate), "-maxrate", str(2 * bitrate), "-bufsize", str(2 * bitrate)]
+        return ["-rc", "vbr", *rate] if codec.endswith("_nvenc") else rate
+    x264, x265, cq = QUALITIES.get(quality, QUALITIES["high"])
+    if codec == "libx264":
+        return ["-crf", str(x264)]
+    if codec == "libx265":
+        return ["-crf", str(x265)]
+    return ["-rc", "vbr", "-cq", str(cq), "-b:v", "0"]
+
+
+def _encoder(info: MediaInfo, preview: bool, gpu: bool = True,
+             quality: Quality = "high", bitrate: int | None = None) -> list[str]:
     chosen = encoders() if gpu else {"sdr": "libx264", "hdr": "libx265"}
-    if preview or not info.hdr:
+    if preview:  # quick and small, whatever the quality chosen for saving
         if chosen["sdr"] == "h264_nvenc":
-            quality = ["-preset", "p1", "-cq", "28"] if preview else \
-                      ["-preset", "p6", "-tune", "hq", "-cq", str(NVENC_CQ)]
-            return ["-c:v", "h264_nvenc", *quality, "-rc", "vbr", "-b:v", "0",
+            return ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "28", "-rc", "vbr", "-b:v", "0",
                     "-profile:v", "high", "-pix_fmt", "yuv420p", "-color_range", "tv"]
-        quality = ["-preset", "veryfast", "-crf", "26"] if preview else \
-                  ["-preset", "medium", "-crf", str(CRF)]
-        return ["-c:v", "libx264", *quality, "-pix_fmt", "yuv420p", "-color_range", "tv"]
-    if chosen["hdr"] == "hevc_nvenc":
-        return ["-c:v", "hevc_nvenc", "-preset", "p6", "-tune", "hq", "-rc", "vbr",
-                "-cq", str(NVENC_CQ), "-b:v", "0", "-profile:v", "main10",
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                "-pix_fmt", "yuv420p", "-color_range", "tv"]
+    codec = chosen["hdr" if info.hdr else "sdr"]
+    rate = _rate_args(codec, quality, bitrate)
+    if codec == "h264_nvenc":
+        return ["-c:v", codec, "-preset", "p6", "-tune", "hq", *rate,
+                "-profile:v", "high", "-pix_fmt", "yuv420p", "-color_range", "tv"]
+    if codec == "libx264":
+        return ["-c:v", codec, "-preset", "medium", *rate, "-pix_fmt", "yuv420p", "-color_range", "tv"]
+    if codec == "hevc_nvenc":
+        return ["-c:v", codec, "-preset", "p6", "-tune", "hq", *rate, "-profile:v", "main10",
                 "-pix_fmt", "p010le", "-color_range", "tv", "-tag:v", "hvc1", *_color_args(info)]
-    args = ["-c:v", "libx265", "-preset", "medium", "-crf", str(HDR_CRF),
+    args = ["-c:v", codec, "-preset", "medium", *rate,
             "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", *_color_args(info)]
     params = ["log-level=error"]
     for param, value in (("colorprim", info.color_primaries),
@@ -308,8 +374,12 @@ async def _run_ffmpeg(args: list[str], cwd: Path, duration: float, phase: str,
 
 async def render(src: Path, info: MediaInfo, edit: Edit, out: Path, *, preview: bool,
                  work: Path, on_progress: Callable[[str, float], None],
-                 cancel: asyncio.Event | None = None) -> MediaInfo:
-    """Trim, stabilize, crop and encode `src` into `out`; returns `probe(out)`."""
+                 cancel: asyncio.Event | None = None, used: dict | None = None) -> MediaInfo:
+    """Trim, stabilize, crop and encode `src` into `out`; returns `probe(out)`.
+
+    `used`, if given, is filled with the encoder and its rate setting: "crf", "cq" or
+    "targetBitrate" (bits/s).
+    """
     src, out, work = src.resolve(), out.resolve(), work.resolve()
     duration = edit.end - edit.start
     # ffmpeg runs in `work`, so the motion file needs no escaping inside the filter
@@ -321,11 +391,25 @@ async def render(src: Path, info: MediaInfo, edit: Edit, out: Path, *, preview: 
                  "-f", "null", "-"],
                 work, duration, "analysing motion", on_progress, cancel)
 
+        bitrate = None if preview else target_bitrate(info, edit)
+
+        def encoder(gpu: bool) -> list[str]:
+            return _encoder(info, preview, gpu, edit.quality, bitrate)
+
         async def encode(gpu: bool) -> None:
+            args = encoder(gpu)
+            if used is not None:
+                used.clear()
+                used["encoder"] = args[1]
+                for flag, name in (("-crf", "crf"), ("-cq", "cq")):
+                    if flag in args:
+                        used[name] = int(args[args.index(flag) + 1])
+                if bitrate:
+                    used["targetBitrate"] = bitrate
             await _run_ffmpeg(
                 [*seek, "-map", "0:v:0", "-map", "0:a:0?",
                  "-vf", _filters(info, edit, preview, detect=False),
-                 *_encoder(info, preview, gpu), "-c:a", "aac", "-b:a", "192k",
+                 *args, "-c:a", "aac", "-b:a", "192k",
                  "-map_metadata", "0", "-movflags", "+faststart+use_metadata_tags",
                  "-f", "mp4", str(out)],
                 work, duration, "encoding", on_progress, cancel)
@@ -333,7 +417,7 @@ async def render(src: Path, info: MediaInfo, edit: Edit, out: Path, *, preview: 
         try:
             await encode(gpu=True)
         except VideoError as exc:
-            if _encoder(info, preview, gpu=True) == _encoder(info, preview, gpu=False):
+            if encoder(gpu=True) == encoder(gpu=False):
                 raise
             # e.g. the GPU is busy with other encodes, or its driver was updated under us
             log.warning("GPU encoding failed (%s), encoding on the CPU instead", exc)

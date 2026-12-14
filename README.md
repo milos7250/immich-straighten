@@ -17,6 +17,8 @@ The original photo is never changed. When you save, the service:
 4. copies the original's sidecar, so dates, locations and descriptions you changed in Immich come along,
 5. **stacks the original under the new photo**, which becomes the stack's main photo.
 
+The Saved screen then names the albums the copy went into, and the quality it was saved at (the JPEG quality, or the video's encoder and bitrate) with its file size.
+
 You can also edit photos that someone else shared with you, through partner sharing or a shared album. The copy goes to **your own** library with the original's date, place and description. It's also added to the albums the original is in where you may add photos: your own albums, and shared albums where you're an editor. The other person's photo, albums and tags are left alone, and nothing is stacked.
 
 ## The editor
@@ -33,6 +35,7 @@ You can also edit photos that someone else shared with you, through partner shar
   - **Show result** (`P`) previews the stretched document.
   - This replaces the angle and crop, since the corners already decide both. The 90° buttons still work.
 - **Compare with the original:** hold `O` (or `\`) to see the photo as it is in Immich, with no rotation, crop or perspective. Let go to get your edit back.
+- **Quality**, next to the Save button: **Auto** (the default) makes the saved JPEG about as big as the original, for each pixel kept, so a cropped photo shrinks with its crop. Maximum, High, Medium and Low are JPEG quality 98, 95, 90 and 80. PNG photos stay lossless PNG. The page remembers your choice.
 - **Keyboard:** the shortcuts for the current mode are listed under the controls.
 - **Videos:** open a video to trim, crop and stabilize it; see Videos below.
 
@@ -46,7 +49,8 @@ Open a video the same way as a photo. The original is never changed, and the edi
 - **Preview:** stabilization is previewed by rendering the clip at 720p on the server. This takes a while, with a progress bar. Preview of an HDR video looks dimmer than the saved file.
 - **Save:** renders the full-quality video again and uploads it. This can take a few minutes for 4K or HDR clips. You can close the tab once a save has started.
 - **Result:** a new `<name>-edited.mp4`, with the original's date and place, in the same albums, and the original stacked under it. The audio stays in step with the trim.
-- **Quality:** normal videos become H.264 MP4. HDR videos stay HDR, as 10-bit HEVC.
+- **Format:** normal videos become H.264 MP4. HDR videos stay HDR, as 10-bit HEVC.
+- **Quality**, next to the Save button: **Auto** (the default) keeps the original's bitrate, so the video is about as big per second and per pixel as the original: a trimmed clip is smaller by as much as it is shorter, a cropped one by as much as it has fewer pixels. Maximum, High, Medium and Low use a fixed quality instead (High is what earlier versions always used). A phone's HEVC video saved as H.264 at the same bitrate loses some quality, so pick High if it matters more than the size. The choice applies to the save only; previews are always quick and small.
 - **HDR and stabilization:** the stabilizer works at 8-bit, so a stabilized HDR video can show slight banding. HDR videos that aren't stabilized keep their full 10-bit quality.
 - **Length:** videos longer than `MAX_VIDEO_SECONDS` (10 minutes by default) are refused. They are also refused when the work volume is too full.
 
@@ -125,7 +129,7 @@ Open the editor's address. In Immich, go to **Account Settings → API Keys**, c
 | `asset.copy` | copying albums, shared links, favourite and sidecar (your own photos) |
 | `stack.create` | stacking the original under the copy (your own photos) |
 | `tag.asset` | copying tags (your own photos) |
-| `album.read`, `albumAsset.create` | adding copies of shared photos to albums |
+| `album.read`, `albumAsset.create` | adding copies of shared photos to albums; `album.read` also lets the Saved screen name the albums of your own photo's copy |
 
 If a permission is missing, the copy is still saved. The page then warns about whichever step failed.
 
@@ -188,7 +192,7 @@ What the GPU encodes depends on its generation:
 
 Stabilization, cropping and decoding still run on the CPU, so a stabilized save speeds up less than a plain trim. If the GPU can't be used at startup, or an encode on it fails (for example because other programs are using all its encoding sessions), the CPU takes over and the log says so. The image's ffmpeg needs NVIDIA driver 530 or newer, so Kepler GPUs (driver 470 at most) don't work.
 
-GPU encoding makes slightly bigger files than the CPU for the same quality. `VIDEO_NVENC_CQ` sets the quality: lower is better and bigger.
+GPU encoding makes slightly bigger files than the CPU for the same quality. With Auto quality the size is the same either way, so the GPU's file looks slightly worse.
 
 ## Security
 
@@ -218,16 +222,14 @@ Environment variables for the container:
 | `IMMICH_PUBLIC_URL` | same as `IMMICH_URL` | Immich's address as seen from your browser |
 | `STRAIGHTEN_PUBLIC_URL` | (none) | This editor's address in the browser; the hotkey needs it |
 | `HOTKEY` | `Shift+E` | Key that opens the current Immich photo in the editor |
-| `JPEG_QUALITY` | `95` | Quality of the saved JPEG |
 | `FILENAME_SUFFIX` | `-straightened` | Added to the original file name |
 | `MAX_IMAGE_PIXELS` | `400000000` | Largest photo (in pixels) the service will open |
 | `WORK_DIR` | `/work` | Where video work files go (the `work` volume) |
 | `MAX_VIDEO_SECONDS` | `600` | Longest video (in seconds) the service will open |
 | `VIDEO_PREVIEW_HEIGHT` | `720` | Height of the stabilization preview |
-| `VIDEO_CRF` | `18` | Quality of saved H.264 videos (lower is better and bigger) |
-| `VIDEO_HDR_CRF` | `20` | Quality of saved HDR (HEVC) videos |
 | `VIDEO_ENCODER` | `cpu` | `nvenc` to encode on an NVIDIA GPU (see [Encoding on an NVIDIA GPU](#encoding-on-an-nvidia-gpu)) |
-| `VIDEO_NVENC_CQ` | `21` | Quality of videos saved on the GPU (lower is better and bigger) |
 | `VIDEO_FILENAME_SUFFIX` | `-edited` | Added to the original video's file name |
 | `VIDEO_IDLE_SECONDS` | `1800` | Video work files are deleted after this many seconds without use |
 | `LOG_LEVEL` | `INFO` | Python log level |
+
+Quality is chosen in the editor, next to each Save button. `JPEG_QUALITY`, `VIDEO_CRF`, `VIDEO_HDR_CRF` and `VIDEO_NVENC_CQ` from earlier versions are no longer read.

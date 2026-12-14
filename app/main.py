@@ -60,7 +60,6 @@ IMMICH_PUBLIC_URL = os.environ.get("IMMICH_PUBLIC_URL", IMMICH_URL).rstrip("/")
 # Needed by the hotkey script, which runs inside Immich's pages and opens this address.
 STRAIGHTEN_PUBLIC_URL = os.environ.get("STRAIGHTEN_PUBLIC_URL", "").rstrip("/")
 HOTKEY = os.environ.get("HOTKEY", "Shift+E")
-JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "95"))
 FILENAME_SUFFIX = os.environ.get("FILENAME_SUFFIX", "-straightened")
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/work"))
 MAX_VIDEO_SECONDS = float(os.environ.get("MAX_VIDEO_SECONDS", "600"))
@@ -87,6 +86,12 @@ PAGE_CSP = "; ".join([
     "base-uri 'none'",
     "form-action 'none'",
 ])
+
+# Quality chosen in the editor -> JPEG quality. "auto" instead looks for the quality that makes
+# the saved photo about as big as the original, per pixel (see encode_jpeg).
+JPEG_QUALITIES = {"max": 98, "high": 95, "medium": 90, "low": 80}
+AUTO_JPEG_RANGE = (60, 98)
+QualityName = Literal["auto", "max", "high", "medium", "low"]
 
 ORIENTATION = 0x0112
 EXIF_IFD = 0x8769
@@ -300,16 +305,47 @@ def keystone_image(img: Image.Image, points: list[tuple[float, float]], aspect: 
     return img.transform(size, Image.Transform.PERSPECTIVE, coeffs, resample=Image.Resampling.BICUBIC)
 
 
+def _jpeg(img: Image.Image, quality: int, optimize: bool, save_kwargs: dict) -> bytes:
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=quality, subsampling=0, optimize=optimize, **save_kwargs)
+    return out.getvalue()
+
+
+def encode_jpeg(img: Image.Image, quality: QualityName, target: int, save_kwargs: dict) -> tuple[bytes, int]:
+    """Encode as JPEG; returns (bytes, quality used).
+
+    With "auto", the highest quality whose file is no bigger than `target` bytes is found by
+    bisection (on quick, unoptimised encodes), down to the bottom of AUTO_JPEG_RANGE.
+    """
+    if quality != "auto":
+        q = JPEG_QUALITIES.get(quality, JPEG_QUALITIES["high"])
+        return _jpeg(img, q, True, save_kwargs), q
+    lo, hi = AUTO_JPEG_RANGE
+    best = lo
+    while lo <= hi:
+        q = (lo + hi) // 2
+        if len(_jpeg(img, q, False, save_kwargs)) <= target:
+            best, lo = q, q + 1
+        else:
+            hi = q - 1
+    return _jpeg(img, best, True, save_kwargs), best
+
+
 def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
                      crop: Crop | None = None, keystone: Keystone | None = None,
-                     ) -> tuple[bytes, str, str, tuple[int, int]]:
+                     quality: QualityName = "high",
+                     ) -> tuple[bytes, str, str, tuple[int, int], int | None]:
     """Rotate clockwise by `angle` degrees, then crop.
 
     Without `crop`, crops to the largest same-aspect rectangle; with it, to that rectangle
     (see custom_crop_box). With `keystone`, the photo is only turned by whole quarter turns
     and then the keystone quadrilateral is stretched to a rectangle (see keystone_image).
 
-    Returns (encoded bytes, file extension, mime type, (width, height)).
+    `quality` picks the JPEG quality; "auto" matches the size of `pixels` per pixel, so a
+    cropped photo is as much smaller as it has fewer pixels.
+
+    Returns (encoded bytes, file extension, mime type, (width, height), JPEG quality used or
+    None for PNG).
     """
     img = Image.open(io.BytesIO(pixels))
     src_format = img.format
@@ -328,6 +364,7 @@ def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
             break
 
     img = ImageOps.exif_transpose(img)  # bake in camera orientation first
+    src_pixels = img.width * img.height
 
     quarters, fine = split_angle(angle)
     # Pillow's ROTATE_90 is counter-clockwise; our angles are clockwise.
@@ -359,7 +396,6 @@ def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
         left, top = (rw - cw) // 2, (rh - ch) // 2
         img = rotated.crop((left, top, left + cw, top + ch))
 
-    out = io.BytesIO()
     save_kwargs: dict = {}
     if icc:
         save_kwargs["icc_profile"] = icc
@@ -372,14 +408,16 @@ def straighten_image(pixels: bytes, exif_source: bytes | None, angle: float,
         save_kwargs["exif"] = exif.tobytes()
 
     if src_format == "PNG":
+        out = io.BytesIO()
         img.save(out, "PNG", optimize=False, **save_kwargs)
-        ext, mime = ".png", "image/png"
-    else:
-        if img.mode not in ("RGB", "L", "CMYK"):
-            img = img.convert("RGB")
-        img.save(out, "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True, **save_kwargs)
-        ext, mime = ".jpg", "image/jpeg"
-    return out.getvalue(), ext, mime, img.size
+        return out.getvalue(), ".png", "image/png", img.size, None
+    if img.mode not in ("RGB", "L", "CMYK"):
+        img = img.convert("RGB")
+    target = round(len(pixels) * img.width * img.height / max(1, src_pixels))
+    data, used = encode_jpeg(img, quality, target, save_kwargs)
+    if quality == "auto":
+        log.info("Auto JPEG quality %d: %d bytes for a target of %d", used, len(data), target)
+    return data, ".jpg", "image/jpeg", img.size, used
 
 
 # --------------------------------------------------------------------------- routes
@@ -572,6 +610,7 @@ class StraightenRequest(BaseModel):
     crop: CropRect | None = Field(None, description="Custom crop; omit for the largest same-aspect crop")
     keystone: KeystoneRequest | None = Field(
         None, description="Perspective correction; replaces the fine angle and the crop (only 90° turns apply)")
+    quality: QualityName = Field("high", description="JPEG quality; auto matches the original's size per pixel")
 
 
 @app.post("/api/straighten")
@@ -602,13 +641,17 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     used_fallback = False
     try:
         try:
-            data, ext, mime, size = await run_in_threadpool(straighten_image, pixels, original, req.angle, crop, keystone)
+            data, ext, mime, size, jpeg_q = await run_in_threadpool(
+                straighten_image, pixels, original, req.angle, crop, keystone, req.quality)
+            source_bytes = len(pixels)
         except UnidentifiedImageError:
             # e.g. RAW files: fall back to Immich's full-size JPEG rendition, if one exists
             try:
                 fullsize = (await immich("GET", f"/assets/{asset_id}/thumbnail", key,
                                          params={"size": "fullsize", "edited": "true"})).content
-                data, ext, mime, size = await run_in_threadpool(straighten_image, fullsize, None, req.angle, crop, keystone)
+                data, ext, mime, size, jpeg_q = await run_in_threadpool(
+                    straighten_image, fullsize, None, req.angle, crop, keystone, req.quality)
+                source_bytes = len(fullsize)
                 used_fallback = True
             except (HTTPException, UnidentifiedImageError) as e:
                 raise HTTPException(415, "Can't read this file format (RAW?), and Immich has no full-size "
@@ -627,11 +670,15 @@ async def straighten(req: StraightenRequest, x_immich_key: str | None = Header(N
     new_id = result["id"]
     if result.get("status") == "duplicate":
         raise HTTPException(409, f"Immich says this exact file already exists ({new_id})")
-    log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s, keystone %s%s)", asset_id, new_id, size[0], size[1],
-             req.angle, "custom" if crop else "auto", "yes" if keystone else "no", "" if mine else ", not owner")
+    log.info("Uploaded %s as %s (%dx%d, %.2f°, crop %s, keystone %s, quality %s%s%s)", asset_id, new_id,
+             size[0], size[1], req.angle, "custom" if crop else "auto", "yes" if keystone else "no", req.quality,
+             f" = {jpeg_q}" if jpeg_q else "", "" if mine else ", not owner")
 
     warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=used_fallback)
-    return _saved(mine, albums_added, new_id, size, warnings)
+    quality = {"preset": req.quality, "format": "png"} if jpeg_q is None else \
+              {"preset": req.quality, "format": "jpeg", "jpegQuality": jpeg_q}
+    quality.update(bytes=len(data), originalBytes=source_bytes)
+    return _saved(mine, albums_added, new_id, size, warnings, quality)
 
 
 def _upload_fields(info: dict, filename: str, mine: bool) -> dict:
@@ -644,10 +691,12 @@ def _upload_fields(info: dict, filename: str, mine: bool) -> dict:
     }
 
 
-def _saved(mine: bool, albums_added: list[str], new_id: str, size: tuple[int, int], warnings: list[str]) -> dict:
+def _saved(mine: bool, albums_added: list[str] | None, new_id: str, size: tuple[int, int],
+           warnings: list[str], quality: dict) -> dict:
     return {
         "mine": mine,
-        "albumsAdded": albums_added,
+        "albumsAdded": albums_added,  # names; None when they couldn't be listed
+        "quality": quality,
         "newId": new_id,
         "url": f"{IMMICH_PUBLIC_URL}/photos/{new_id}",
         "width": size[0],
@@ -661,7 +710,8 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
     """Copy albums, shared links, favourite, sidecar, tags and stacking from the original
     `info` to the uploaded copy `new_id`; for someone else's asset, add the copy to their
     albums you may add to. With `exif_fallback` (or not `mine`), set date, location and
-    description through the API. Returns (warnings, names of albums added to)."""
+    description through the API. Returns (warnings, names of the albums the copy was added to,
+    or None if they couldn't be listed)."""
     asset_id = info["id"]
     # Everything below is best effort: the new asset exists now, so report problems instead of failing.
     warnings: list[str] = []
@@ -669,12 +719,15 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
     async def step(label: str, coro):
         try:
             await coro
+            return True
         except HTTPException as e:
             log.warning("%s failed: %s", label, e.detail)
             warnings.append(f"{label}: {e.detail}")
+            return False
 
+    copied = False
     if mine:
-        await step("Copying albums, shared links, favourite and sidecar", immich(
+        copied = await step("Copying albums, shared links, favourite and sidecar", immich(
             "PUT", "/assets/copy", key,
             json={"sourceId": asset_id, "targetId": new_id, "albums": True, "sharedLinks": True,
                   "favorite": True, "sidecar": True, "stack": False},
@@ -685,7 +738,17 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
             await step("Copying tags", immich("PUT", "/tags/assets", key,
                                               json={"tagIds": tag_ids, "assetIds": [new_id]}))
 
-    albums_added: list[str] = []
+    albums_added: list[str] | None = []
+    if mine and copied:
+        # Immich copied the album memberships; ask which albums those are, to tell the user.
+        try:
+            albums = (await immich("GET", "/albums", key, params={"assetId": new_id})).json()
+            albums_added = sorted(a.get("albumName") or a["id"] for a in albums)
+        except HTTPException as e:
+            log.info("Listing the copy's albums failed: %s", e.detail)
+            albums_added = None
+    elif mine:
+        albums_added = None
     if not mine:
         # Add the copy to the albums you can see the original in and are allowed to add to
         # (your own albums, and shared albums where you're an editor).
@@ -840,6 +903,7 @@ class VideoEditRequest(BaseModel):
     end: float
     crop: CropRect | None = None
     stabilize: Literal["off", "gentle", "normal", "strong"] = "off"
+    quality: QualityName = Field("high", description="Quality of a save; auto keeps the original's bitrate")
 
 
 TRIM_SLACK = 1.0  # seconds an end point may overshoot the duration and still be clamped
@@ -905,10 +969,11 @@ async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session:
         # Immich's duration can be missing or differ slightly from the file's own: the
         # trim is checked again against the file, and an end just past it is clamped.
         end = _check_trim(req, media.duration)
-        edit = Edit(req.start, end, crop, req.stabilize)
+        edit = Edit(req.start, end, crop, req.stabilize, req.quality)
         out = job.dir / f"{kind}.mp4"
+        used: dict = {}
         result = await render(src, media, edit, out, preview=kind == "preview", work=job.dir,
-                              on_progress=progress, cancel=job.cancel)
+                              on_progress=progress, cancel=job.cancel, used=used)
         job.output = out
         if kind == "preview":
             # HDR is only known once the original is probed; the page shows a note for it
@@ -925,13 +990,16 @@ async def _video_job(req: VideoEditRequest, kind: str, key: str | None, session:
         new_id = uploaded["id"]
         if uploaded.get("status") == "duplicate":
             raise HTTPException(409, f"Immich says this exact file already exists ({new_id})")
-        log.info("Uploaded video %s as %s (%dx%d, %.2f-%.2f s, crop %s, stabilize %s%s)", asset_id, new_id,
+        log.info("Uploaded video %s as %s (%dx%d, %.2f-%.2f s, crop %s, stabilize %s, quality %s%s)", asset_id, new_id,
                  result.width, result.height, edit.start, edit.end, "yes" if crop else "no", req.stabilize,
+                 req.quality,
                  "" if mine else ", not owner")
         progress("finishing", 1.0)
         # Container metadata is carried over by ffmpeg; only someone else's video needs Immich's values.
         warnings, albums_added = await finish_copy(key, user, info, new_id, mine=mine, exif_fallback=not mine)
-        job.result = _saved(mine, albums_added, new_id, (result.width, result.height), warnings)
+        quality = {"preset": req.quality, **used, "bitrate": result.video_bitrate,
+                   "originalBitrate": media.video_bitrate, "bytes": out.stat().st_size}
+        job.result = _saved(mine, albums_added, new_id, (result.width, result.height), warnings, quality)
         job.output = None
         shutil.rmtree(job.dir, ignore_errors=True)
 
