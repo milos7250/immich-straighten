@@ -15,7 +15,7 @@ The original photo is never changed. When you save, the service:
 2. uploads the result as a **new photo** (`<name>-straightened.jpg`), keeping the EXIF date, camera and GPS,
 3. puts it in the **same albums** and shared links, with the same favourite status, archive status and tags,
 4. copies the original's sidecar, so dates, locations and descriptions you changed in Immich come along,
-5. **stacks the original under the new photo**, which becomes the stack's main photo.
+5. **stacks the original under the new photo**, which becomes the stack's main photo. Edit the same photo again and the newest copy goes on top of that stack, with the earlier copies and the original under it.
 
 The Saved screen then names the albums the copy went into, and the quality it was saved at (the JPEG quality, or the video's encoder and bitrate) with its file size.
 

@@ -791,8 +791,14 @@ async def finish_copy(key: str, user: dict, info: dict, new_id: str, *, mine: bo
             await step("Copying date, location and description", immich("PUT", f"/assets/{new_id}", key, json=update))
 
     if mine:
+        # Immich only merges existing stacks whose main asset is listed. When the original is
+        # already under an earlier copy, list that copy too, or it would be left behind alone.
+        stack_ids = [new_id, asset_id]
+        primary = (info.get("stack") or {}).get("primaryAssetId")
+        if primary and primary not in stack_ids:
+            stack_ids.append(primary)
         await step("Stacking the original under the new copy", immich(
-            "POST", "/stacks", key, json={"assetIds": [new_id, asset_id]},
+            "POST", "/stacks", key, json={"assetIds": stack_ids},
         ))
 
     return warnings, albums_added

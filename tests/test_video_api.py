@@ -256,6 +256,23 @@ async def test_photo_albums_unknown_without_album_read(api, immich_mock):
                                "bytes": body["quality"]["bytes"], "originalBytes": len(immich_mock.clip)}
 
 
+async def test_second_edit_joins_the_existing_stack(api, immich_mock):
+    # the first edit made "copy-1" the main asset, with the original under it
+    immich_mock.clip = _photo((200, 150))
+    immich_mock.assets[IMAGE_ID]["stack"] = {"id": "s1", "primaryAssetId": "copy-1", "assetCount": 2}
+    r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5}, headers=H)
+    stack = [c for c in immich_mock.requests if c[1] == "/stacks"][0]
+    assert stack[2] == {"assetIds": [r.json()["newId"], IMAGE_ID, "copy-1"]}
+
+
+async def test_editing_the_main_copy_stacks_once(api, immich_mock):
+    immich_mock.clip = _photo((200, 150))
+    immich_mock.assets[IMAGE_ID]["stack"] = {"id": "s1", "primaryAssetId": IMAGE_ID, "assetCount": 2}
+    r = await api.post("/api/straighten", json={"assetId": IMAGE_ID, "angle": 5}, headers=H)
+    stack = [c for c in immich_mock.requests if c[1] == "/stacks"][0]
+    assert stack[2] == {"assetIds": [r.json()["newId"], IMAGE_ID]}
+
+
 async def test_straighten_refuses_video(api):
     r = await api.post("/api/straighten", json={"assetId": VIDEO_ID, "angle": 5}, headers=H)
     assert r.status_code == 400
